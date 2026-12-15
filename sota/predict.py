@@ -24,7 +24,7 @@ import torch
 from .common import load_align, summarize, user_metrics
 from .data import LaneBatcher, UserStream, cached_raw, make_loader
 from .model import Net, reset_state
-from .train import parse_users, to_dev
+from .train import parse_users, run, to_dev
 
 
 @torch.no_grad()
@@ -38,7 +38,7 @@ def stream_logits(models, loader, B, L, dev, amp):
         for i, model in enumerate(models):
             states[i] = reset_state(states[i], batch["reset"])
             with torch.autocast(dev.type, dtype=torch.float16, enabled=amp):
-                out, states[i] = model(batch["num"], batch["cat"].long(), states[i])
+                out, states[i], _ = run(model, batch, states[i])
             acc = acc + out[..., 0].float()
         lg = (acc / len(models)).cpu().numpy()
         for b, u, pos, m in meta:

@@ -18,6 +18,12 @@ from .common import summarize, user_metrics
 from .data import KIND_LONG, KIND_SHORT, LaneBatcher, UserStream, build_user, lane_batches, make_loader
 from .model import Net, reset_state
 
+TARGETS = ("rating", "ldur", "kind")
+
+
+def run(model, batch, state):
+    return model(batch["num"], batch["cat"].long(), state, batch["rating"].long(), batch["ldur"], batch["kind"])
+
 
 def parse_users(s):
     out = []
@@ -41,7 +47,7 @@ def predict(model, loader, B, L, dev, amp):
         batch = to_dev(batch, dev)
         state = reset_state(state, batch["reset"])
         with torch.autocast(dev.type, dtype=torch.float16, enabled=amp):
-            out, state = model(batch["num"], batch["cat"].long(), state)
+            out, state, _ = run(model, batch, state)
         p = torch.sigmoid(out[..., 0]).cpu().numpy()
         for b, u, pos, m in meta:
             ev = u["eval"][pos : pos + m].numpy()
@@ -86,6 +92,8 @@ def main():
     ap.add_argument("--resume", default=None)
     ap.add_argument("--threads", type=int, default=0)
     ap.add_argument("--ema", type=float, default=0.0, help="decay of the weight average used for evaluation (0 = off)")
+    ap.add_argument("--fb", type=int, default=0, help="width of the error-feedback stage (0 = off)")
+    ap.add_argument("--w-aux", type=float, default=0.5, help="weight of the first-stage loss when --fb is on")
     a = ap.parse_args()
 
     torch.manual_seed(a.seed)
@@ -106,7 +114,8 @@ def main():
     (out / "args.json").write_text(json.dumps({**vars(a), "val_users": val_users}))
     print(f"train users {len(users)}  val users {len(val_users)}  device {dev}", flush=True)
 
-    model = Net(d=a.d, layers=a.layers, d_in=a.d_in, dropout=a.dropout, rnn=a.rnn).to(dev)
+    mk = dict(d=a.d, layers=a.layers, d_in=a.d_in, dropout=a.dropout, rnn=a.rnn, fb=a.fb)
+    model = Net(**mk).to(dev)
     print("parameters", sum(p.numel() for p in model.parameters()), flush=True)
     start = 0
     if a.resume:
@@ -148,7 +157,7 @@ def main():
     val_stream = UserStream(a.data, val_users, align_dir=a.align, cache_dir=a.cache)
     ema = None
     if a.ema > 0:
-        ema = Net(d=a.d, layers=a.layers, d_in=a.d_in, dropout=a.dropout, rnn=a.rnn).to(dev)
+        ema = Net(**mk).to(dev)
         ema.load_state_dict(ck["ema"] if a.resume and "ema" in ck else model.state_dict())
         ema.requires_grad_(False)
     scaler = torch.amp.GradScaler(dev.type, enabled=amp)
@@ -167,23 +176,28 @@ def main():
         batch = to_dev(next(lanes), dev)
         state = reset_state(state, batch["reset"])
         with torch.autocast(dev.type, dtype=torch.float16, enabled=amp):
-            o, state = model(batch["num"], batch["cat"].long(), state)
+            o, state, o1 = run(model, batch, state)
         kind = batch["kind"]
         rating = batch["rating"].long()
         y = (rating > 1).float()
         uw = batch["n_long"].clamp(min=1.0).pow(-a.alpha).view(-1, 1).expand_as(y)
-        bce = F.binary_cross_entropy_with_logits(o[..., 0], y, reduction="none")
         ml, ms = kind == KIND_LONG, kind == KIND_SHORT
-        w_long = uw * ml
-        loss_long = (bce * w_long).sum() / w_long.sum().clamp(min=1e-9)
-        w_short = uw * ms
-        loss_short = (bce * w_short).sum() / w_short.sum().clamp(min=1e-9)
+        w_long, w_short = uw * ml, uw * ms
         scored = (ml | ms).float() * uw
-        ce = F.cross_entropy(o[..., 1:5].reshape(-1, 4), (rating - 1).reshape(-1), reduction="none")
-        loss_rating = (ce * scored.reshape(-1)).sum() / scored.sum().clamp(min=1e-9)
-        hub = F.smooth_l1_loss(o[..., 5], batch["ldur"].float() - 9.0, reduction="none")
-        loss_dur = (hub * scored).sum() / scored.sum().clamp(min=1e-9)
-        loss = loss_long + a.w_short * loss_short + a.w_rating * loss_rating + a.w_dur * loss_dur
+
+        def losses(o):
+            bce = F.binary_cross_entropy_with_logits(o[..., 0], y, reduction="none")
+            l_long = (bce * w_long).sum() / w_long.sum().clamp(min=1e-9)
+            l_short = (bce * w_short).sum() / w_short.sum().clamp(min=1e-9)
+            ce = F.cross_entropy(o[..., 1:5].reshape(-1, 4), (rating - 1).reshape(-1), reduction="none")
+            l_rating = (ce * scored.reshape(-1)).sum() / scored.sum().clamp(min=1e-9)
+            hub = F.smooth_l1_loss(o[..., 5], batch["ldur"].float() - 9.0, reduction="none")
+            l_dur = (hub * scored).sum() / scored.sum().clamp(min=1e-9)
+            return l_long + a.w_short * l_short + a.w_rating * l_rating + a.w_dur * l_dur, l_long, l_short, l_rating
+
+        loss, loss_long, loss_short, loss_rating = losses(o)
+        if o1 is not None:
+            loss = loss + a.w_aux * losses(o1)[0]
         opt.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
         scaler.unscale_(opt)
@@ -207,10 +221,12 @@ def main():
             agg[:] = 0
         if (step + 1) % a.val_every == 0 or step + 1 == a.steps:
             net = ema if ema is not None else model
-            res = predict(net, make_loader(val_stream, min(a.workers, 4)), 32, 4096, dev, amp)
-            rows = [user_metrics(u, y_, p_, b_) for u, (y_, p_, b_) in res.items() if len(y_)]
+            vl = lambda m: predict(m, make_loader(val_stream, min(a.workers, 4)), 32, 4096, dev, amp)  # noqa: E731
+            rows = [user_metrics(u, y_, p_, b_) for u, (y_, p_, b_) in vl(net).items() if len(y_)]
             sm = summarize(rows)
             rec = {"step": step + 1, **sm, "minutes": (time.time() - t0) / 60}
+            if ema is not None:  # also the un-averaged weights, comparable with runs without --ema
+                rec["raw"] = summarize([user_metrics(u, y_, p_, b_) for u, (y_, p_, b_) in vl(model).items() if len(y_)])
             print("VAL", json.dumps(rec), flush=True)
             log.write(json.dumps(rec) + "\n")
             log.flush()
