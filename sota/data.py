@@ -46,15 +46,7 @@ def build_user(data_dir, uid, align_dir=None, cache_dir=None, window=None, burn=
     valid = (rating >= 1) & (rating <= 4)
     new = X[:, 0] > 0
     kind = np.where(valid & ~new, np.where(raw["ed"] > 0, KIND_LONG, KIND_SHORT), KIND_NONE).astype(np.uint8)
-    num = np.empty((n, F_NUM_IN), np.float16)
-    num[:, :F_NUM] = np.clip(X, -60000, 60000)
     ldur = np.log(10.0 + raw["dur"].astype(np.float32))
-    num[0, F_NUM] = 0
-    num[1:, F_NUM] = ldur[:-1]
-    cat = np.empty((n, F_CAT_IN), np.uint8)
-    cat[:, :F_CAT] = C
-    cat[0, F_CAT] = 0
-    cat[1:, F_CAT] = np.where(valid[:-1], rating[:-1], 0)
     n_long = int((kind == KIND_LONG).sum())
     out = {"uid": uid, "n_long": n_long}
     if align_dir is not None:
@@ -66,11 +58,25 @@ def build_user(data_dir, uid, align_dir=None, cache_dir=None, window=None, burn=
         s = int(rng.integers(0, n - window + 1))
         e = s + window
         nb = burn if s > 0 else 0
+    # build only the selected window (fresh arrays, so workers ship just this slice)
+    m = e - s
+    num = np.empty((m, F_NUM_IN), np.float16)
+    num[:, :F_NUM] = np.clip(X[s:e], -60000, 60000)
+    cat = np.empty((m, F_CAT_IN), np.uint8)
+    cat[:, :F_CAT] = C[s:e]
+    if s == 0:
+        num[0, F_NUM] = 0
+        num[1:, F_NUM] = ldur[: e - 1]
+        cat[0, F_CAT] = 0
+        cat[1:, F_CAT] = np.where(valid[: e - 1], rating[: e - 1], 0)
+    else:
+        num[:, F_NUM] = ldur[s - 1 : e - 1]
+        cat[:, F_CAT] = np.where(valid[s - 1 : e - 1], rating[s - 1 : e - 1], 0)
     kind = kind[s:e].copy()
     kind[:nb] = KIND_NONE  # state is cold at a mid-history start: do not score it
     out.update(
-        num=torch.from_numpy(num[s:e]),
-        cat=torch.from_numpy(cat[s:e]),
+        num=torch.from_numpy(num),
+        cat=torch.from_numpy(cat),
         rating=torch.from_numpy(np.clip(rating[s:e], 1, 4).astype(np.uint8)),
         ldur=torch.from_numpy(ldur[s:e].astype(np.float16)),
         kind=torch.from_numpy(kind),
