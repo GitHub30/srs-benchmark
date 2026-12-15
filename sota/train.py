@@ -84,6 +84,7 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--resume", default=None)
     ap.add_argument("--threads", type=int, default=0)
+    ap.add_argument("--ema", type=float, default=0.0, help="decay of the weight average used for evaluation (0 = off)")
     a = ap.parse_args()
 
     torch.manual_seed(a.seed)
@@ -147,6 +148,11 @@ def main():
     )  # fmt: skip
     val_stream = UserStream(a.data, val_users, align_dir=a.align, cache_dir=a.cache)
     lanes = LaneBatcher(train_loader, a.B, a.L)
+    ema = None
+    if a.ema > 0:
+        ema = Net(d=a.d, layers=a.layers, d_in=a.d_in, dropout=a.dropout, rnn=a.rnn).to(dev)
+        ema.load_state_dict(ck["ema"] if a.resume and "ema" in ck else model.state_dict())
+        ema.requires_grad_(False)
     scaler = torch.amp.GradScaler(dev.type, enabled=amp)
     if amp:
         torch.backends.cudnn.benchmark = True
@@ -186,6 +192,11 @@ def main():
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         scaler.step(opt)
         scaler.update()
+        if ema is not None:
+            dk = min(a.ema, (step + 1) / (step + 10))
+            with torch.no_grad():
+                for pe, pm in zip(ema.parameters(), model.parameters()):
+                    pe.lerp_(pm, 1 - dk)
         agg += np.array([loss_long.item(), loss_short.item(), loss_rating.item(), 1.0])
         if (step + 1) % 50 == 0:
             el = time.time() - t0
@@ -197,7 +208,8 @@ def main():
             )
             agg[:] = 0
         if (step + 1) % a.val_every == 0 or step + 1 == a.steps:
-            res = predict(model, make_loader(val_stream, min(a.workers, 4)), 32, 4096, dev, amp)
+            net = ema if ema is not None else model
+            res = predict(net, make_loader(val_stream, min(a.workers, 4)), 32, 4096, dev, amp)
             rows = [user_metrics(u, y_, p_, b_) for u, (y_, p_, b_) in res.items() if len(y_)]
             sm = summarize(rows)
             rec = {"step": step + 1, **sm, "minutes": (time.time() - t0) / 60}
@@ -205,10 +217,12 @@ def main():
             log.write(json.dumps(rec) + "\n")
             log.flush()
             ck = {"model": model.state_dict(), "cfg": model.cfg, "step": step + 1, "opt": opt.state_dict()}
+            if ema is not None:
+                ck["ema"] = ema.state_dict()
             torch.save(ck, out / "last.pt")
             if sm["LogLoss"] < best:
                 best = sm["LogLoss"]
-                torch.save({k: v for k, v in ck.items() if k != "opt"}, out / "best.pt")
+                torch.save({"model": net.state_dict(), "cfg": model.cfg, "step": step + 1}, out / "best.pt")
 
 
 if __name__ == "__main__":

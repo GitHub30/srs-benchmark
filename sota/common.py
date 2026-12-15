@@ -33,7 +33,7 @@ def rmse_bins(y, p, bins):
 def user_metrics(uid, y, p, bins):
     p = np.clip(p.astype(np.float64), 1e-6, 1 - 1e-6)
     try:
-        auc = round(float(roc_auc_score(y, p)), 6)
+        auc = round(float(roc_auc_score(y, p)), 6) if 0 < y.sum() < len(y) else None
     except ValueError:
         auc = None
     return {
@@ -52,6 +52,6 @@ def summarize(rows):
     """Unweighted mean over users, as in the README tables."""
     out = {}
     for k in ("LogLoss", "RMSE(bins)", "AUC"):
-        v = [r["metrics"][k] for r in rows if r["metrics"][k] is not None]
+        v = [r["metrics"][k] for r in rows if r["metrics"][k] is not None and np.isfinite(r["metrics"][k])]
         out[k] = float(np.mean(v))
     return out
