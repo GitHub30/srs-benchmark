@@ -173,3 +173,32 @@ class LaneBatcher:
         if not meta:
             raise StopIteration
         return dict(num=num, cat=cat, rating=rating, ldur=ldur, kind=kind, n_long=uw, reset=reset, meta=meta)
+
+
+class LaneStream(torch.utils.data.IterableDataset):
+    """Worker-side lane assembly: every loader worker owns ``lanes`` lanes and yields
+    ready ``[lanes, L]`` blocks forever.  The loader hands blocks out worker by worker
+    in a fixed cycle, so concatenating one block from each worker gives a batch whose
+    rows keep following the same users from step to step."""
+
+    def __init__(self, user_stream, lanes, L):
+        self.user_stream, self.lanes, self.L = user_stream, lanes, L
+
+    def __iter__(self):
+        for batch in LaneBatcher(self.user_stream, self.lanes, self.L):
+            batch.pop("meta")
+            yield batch
+
+
+def lane_batches(user_stream, B, L, workers):
+    """Infinite iterator of training batches with about ``B`` lanes."""
+    w = max(workers, 1)
+    lanes = max(B // w, 1)
+    loader = torch.utils.data.DataLoader(
+        LaneStream(user_stream, lanes, L), batch_size=None, num_workers=workers,
+        prefetch_factor=3 if workers else None, persistent_workers=bool(workers),
+    )  # fmt: skip
+    it = iter(loader)
+    while True:
+        blocks = [next(it) for _ in range(w)]
+        yield {k: torch.cat([b[k] for b in blocks], 0) for k in blocks[0]}

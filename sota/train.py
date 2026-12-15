@@ -15,7 +15,7 @@ import torch
 import torch.nn.functional as F
 
 from .common import summarize, user_metrics
-from .data import KIND_LONG, KIND_SHORT, LaneBatcher, UserStream, build_user, make_loader
+from .data import KIND_LONG, KIND_SHORT, LaneBatcher, UserStream, build_user, lane_batches, make_loader
 from .model import Net, reset_state
 
 
@@ -141,13 +141,10 @@ def main():
         q = (step - a.warmup) / max(1, a.steps - a.warmup)
         return a.lr * (0.02 + 0.98 * 0.5 * (1 + math.cos(math.pi * min(q, 1.0))))
 
-    train_loader = make_loader(
-        UserStream(a.data, users, cache_dir=a.cache, window=a.window, burn=a.burn,
-                   shuffle=True, loop=True, seed=a.seed + start),
-        a.workers,
-    )  # fmt: skip
+    train_stream = UserStream(a.data, users, cache_dir=a.cache, window=a.window, burn=a.burn,
+                              shuffle=True, loop=True, seed=a.seed + start)  # fmt: skip
+    lanes = lane_batches(train_stream, a.B, a.L, a.workers)
     val_stream = UserStream(a.data, val_users, align_dir=a.align, cache_dir=a.cache)
-    lanes = LaneBatcher(train_loader, a.B, a.L)
     ema = None
     if a.ema > 0:
         ema = Net(d=a.d, layers=a.layers, d_in=a.d_in, dropout=a.dropout, rnn=a.rnn).to(dev)
@@ -203,7 +200,7 @@ def main():
             print(
                 f"step {step + 1} long {agg[0] / agg[3]:.4f} short {agg[1] / agg[3]:.4f} "
                 f"rating {agg[2] / agg[3]:.4f} lr {lr_at(step):.2e} "
-                f"{(step + 1 - start) * a.B * a.L / el / 1e3:.0f}k ev/s {el / 60:.1f}m",
+                f"{(step + 1 - start) * kind.numel() / el / 1e3:.0f}k ev/s {el / 60:.1f}m",
                 flush=True,
             )
             agg[:] = 0
