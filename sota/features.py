@@ -17,7 +17,8 @@ import pandas as pd
 from numba import njit
 
 K_HIST = 6  # previous reviews of the same card that are passed through verbatim
-HALF_LIVES = (8.0, 32.0, 128.0, 512.0, 2048.0)
+HALF_LIVES = (2.0, 8.0, 32.0, 128.0, 512.0, 2048.0)
+I128, I512 = 3, 4
 N_HL = len(HALF_LIVES)
 N_ED_BUCKETS = 24
 PRIOR = 0.85
@@ -57,7 +58,7 @@ def _names():
         num += [
             f"{g}_td_n_all", f"{g}_td_n_long", f"{g}_td_acc", f"{g}_td_new",
             f"{g}_td_dur", f"{g}_td_acc_short", f"{g}_gap_days", f"{g}_yd_acc",
-            f"{g}_yd_n", f"{g}_n_days",
+            f"{g}_yd_n", f"{g}_n_days", f"{g}_gap_events",
         ]  # fmt: skip
     for c in ("ed", "nlong", "state", "lapse", "lastr", "fsrs"):
         num += [f"cond_{c}_y", f"cond_{c}_n"]
@@ -198,6 +199,7 @@ def _compute(card, note, deck, preset, day, rating, state, dur, ed, es, w, F_NUM
     g_prev_day = np.full(G, -1, np.int32)
     g_n_days = np.zeros(G, np.int32)
     g_n_cards = np.zeros(G, np.int32)
+    g_last_t = np.zeros(G, np.int32)
     # ---- user-level conditional tables (non-same-day reviews only)
     sizes = np.array([N_ED_BUCKETS, 8, 5, 5, 5, 10])
     offs = np.zeros(7, np.int64)
@@ -283,7 +285,7 @@ def _compute(card, note, deck, preset, day, rating, state, dur, ed, es, w, F_NUM
         # ---------------- note (sibling cards)
         x[j] = np.log1p(float(n_cards[nt])); j += 1
         x[j] = np.log1p(float(n_nlong[nt])); j += 1
-        um = (g_num[0, 3] + PRIOR) / (g_den[0, 3] + 1.0)
+        um = (g_num[0, I512] + PRIOR) / (g_den[0, I512] + 1.0)
         x[j] = (n_sum_y[nt] + um * 3.0) / (n_nlong[nt] + 3.0); j += 1
         # most recent review of a *different* card of the same note
         if n_last_card[nt] >= 0 and n_last_card[nt] != c:
@@ -311,7 +313,7 @@ def _compute(card, note, deck, preset, day, rating, state, dur, ed, es, w, F_NUM
                 x[j] = (g_sh_num[g, i] + PRIOR) / (g_sh_den[g, i] + 1.0); j += 1
             for i in range(2):
                 x[j] = (g_du_num[g, i] + 9.0) / (g_du_den[g, i] + 1.0); j += 1
-            base = (g_num[g, 2] + PRIOR) / (g_den[g, 2] + 1.0)
+            base = (g_num[g, I128] + PRIOR) / (g_den[g, I128] + 1.0)
             if g_day[g] == dy:
                 x[j] = np.log1p(g_td[g, 0]); j += 1
                 x[j] = np.log1p(g_td[g, 1]); j += 1
@@ -335,6 +337,7 @@ def _compute(card, note, deck, preset, day, rating, state, dur, ed, es, w, F_NUM
                 x[j + 8] = np.log1p(g_td[g, 1])
                 j += 9
             x[j] = np.log1p(float(g_n_days[g])); j += 1
+            x[j] = np.log1p(float(t - g_last_t[g])) if g_n_all[g] > 0 else 0.0; j += 1
         # ---------------- conditional running retention (user level)
         if not new:
             b = int(2.0 * np.log2(max(e_d, 1.0)))
@@ -467,7 +470,7 @@ def _compute(card, note, deck, preset, day, rating, state, dur, ed, es, w, F_NUM
                 if g_day[g] >= 0:
                     g_prev_day[g] = g_day[g]
                     if g_td[g, 1] > 0:
-                        bb = (g_num[g, 2] + PRIOR) / (g_den[g, 2] + 1.0)
+                        bb = (g_num[g, I128] + PRIOR) / (g_den[g, I128] + 1.0)
                         g_yd_acc[g] = (g_td[g, 2] + bb * 4.0) / (g_td[g, 1] + 4.0)
                     else:
                         g_yd_acc[g] = -1.0
@@ -477,6 +480,7 @@ def _compute(card, note, deck, preset, day, rating, state, dur, ed, es, w, F_NUM
                     g_td[g, q] = 0.0
                 g_n_days[g] += 1
             g_n_all[g] += 1
+            g_last_t[g] = t
             g_td[g, 0] += 1.0
             g_td[g, 4] += float(dur[t])
             for i in range(2):
