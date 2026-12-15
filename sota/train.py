@@ -40,7 +40,7 @@ def predict(model, loader, B, L, dev, amp):
         meta = batch["meta"]
         batch = to_dev(batch, dev)
         state = reset_state(state, batch["reset"])
-        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp):
+        with torch.autocast(dev.type, dtype=torch.float16, enabled=amp):
             out, state = model(batch["num"], batch["cat"].long(), state)
         p = torch.sigmoid(out[..., 0]).cpu().numpy()
         for b, u, pos, m in meta:
@@ -147,6 +147,11 @@ def main():
     )  # fmt: skip
     val_stream = UserStream(a.data, val_users, align_dir=a.align, cache_dir=a.cache)
     lanes = LaneBatcher(train_loader, a.B, a.L)
+    scaler = torch.amp.GradScaler(dev.type, enabled=amp)
+    if amp:
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     state = None
     t0 = time.time()
     agg = np.zeros(4)
@@ -157,7 +162,7 @@ def main():
             g["lr"] = lr_at(step)
         batch = to_dev(next(lanes), dev)
         state = reset_state(state, batch["reset"])
-        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp):
+        with torch.autocast(dev.type, dtype=torch.float16, enabled=amp):
             o, state = model(batch["num"], batch["cat"].long(), state)
         kind = batch["kind"]
         rating = batch["rating"].long()
@@ -176,9 +181,11 @@ def main():
         loss_dur = (hub * scored).sum() / scored.sum().clamp(min=1e-9)
         loss = loss_long + a.w_short * loss_short + a.w_rating * loss_rating + a.w_dur * loss_dur
         opt.zero_grad(set_to_none=True)
-        loss.backward()
+        scaler.scale(loss).backward()
+        scaler.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        opt.step()
+        scaler.step(opt)
+        scaler.update()
         agg += np.array([loss_long.item(), loss_short.item(), loss_rating.item(), 1.0])
         if (step + 1) % 50 == 0:
             el = time.time() - t0
