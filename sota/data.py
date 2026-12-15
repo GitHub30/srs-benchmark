@@ -1,0 +1,169 @@
+"""User streams for stateful (truncated-BPTT) training and inference.
+
+A worker turns one user into a block of tensors (features for every review in
+chronological order).  ``LaneBatcher`` then lays several users side by side:
+each of the ``B`` lanes walks through one user ``L`` reviews at a time, so the
+recurrent state can be carried from one batch to the next, and a lane that
+finishes its user picks up the next one with a fresh state.
+"""
+
+import os
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from .common import load_align
+from .features import F_CAT, F_NUM, compute_features, load_user
+
+F_NUM_IN = F_NUM + 1  # + log duration of the previous review
+F_CAT_IN = F_CAT + 1  # + rating of the previous review
+KIND_NONE, KIND_LONG, KIND_SHORT = 0, 1, 2
+
+
+def cached_raw(data_dir, uid, cache_dir=None):
+    if cache_dir is None:
+        return load_user(data_dir, uid)
+    f = Path(cache_dir) / f"{uid}.npz"
+    if f.exists():
+        with np.load(f) as z:
+            return {k: z[k] for k in z.files}
+    raw = load_user(data_dir, uid)
+    tmp = f"{f}.{os.getpid()}.tmp.npz"
+    np.savez(tmp, **raw)
+    os.replace(tmp, f)
+    return raw
+
+
+def build_user(data_dir, uid, align_dir=None, cache_dir=None, window=None, burn=0, rng=None):
+    """Features and targets of one user (optionally a random window of it)."""
+    raw = cached_raw(data_dir, uid, cache_dir)
+    n = len(raw["card"])
+    if n == 0:
+        return None
+    X, C = compute_features(raw)
+    rating = raw["rating"].astype(np.int64)
+    valid = (rating >= 1) & (rating <= 4)
+    new = X[:, 0] > 0
+    kind = np.where(valid & ~new, np.where(raw["ed"] > 0, KIND_LONG, KIND_SHORT), KIND_NONE).astype(np.uint8)
+    num = np.empty((n, F_NUM_IN), np.float16)
+    num[:, :F_NUM] = np.clip(X, -60000, 60000)
+    ldur = np.log(10.0 + raw["dur"].astype(np.float32))
+    num[0, F_NUM] = 0
+    num[1:, F_NUM] = ldur[:-1]
+    cat = np.empty((n, F_CAT_IN), np.uint8)
+    cat[:, :F_CAT] = C
+    cat[0, F_CAT] = 0
+    cat[1:, F_CAT] = np.where(valid[:-1], rating[:-1], 0)
+    n_long = int((kind == KIND_LONG).sum())
+    out = {"uid": uid, "n_long": n_long}
+    if align_dir is not None:
+        mask, bins = load_align(align_dir, uid, n)
+        out["eval"] = torch.from_numpy(mask)
+        out["bins"] = bins
+    s, e, nb = 0, n, 0
+    if window is not None and n > window:
+        s = int(rng.integers(0, n - window + 1))
+        e = s + window
+        nb = burn if s > 0 else 0
+    kind = kind[s:e].copy()
+    kind[:nb] = KIND_NONE  # state is cold at a mid-history start: do not score it
+    out.update(
+        num=torch.from_numpy(num[s:e]),
+        cat=torch.from_numpy(cat[s:e]),
+        rating=torch.from_numpy(np.clip(rating[s:e], 1, 4).astype(np.uint8)),
+        ldur=torch.from_numpy(ldur[s:e].astype(np.float16)),
+        kind=torch.from_numpy(kind),
+        start=s,
+    )
+    return out
+
+
+class UserStream(torch.utils.data.IterableDataset):
+    def __init__(self, data_dir, users, align_dir=None, cache_dir=None, window=None,
+                 burn=0, shuffle=False, loop=False, seed=0):  # fmt: skip
+        self.a = dict(data_dir=data_dir, align_dir=align_dir, cache_dir=cache_dir, window=window, burn=burn)
+        self.users, self.shuffle, self.loop, self.seed = list(users), shuffle, loop, seed
+
+    def __iter__(self):
+        info = torch.utils.data.get_worker_info()
+        wid, nw = (info.id, info.num_workers) if info else (0, 1)
+        torch.set_num_threads(1)
+        rng = np.random.default_rng(self.seed * 1000 + wid)
+        epoch = 0
+        while True:
+            order = np.array(self.users)
+            if self.shuffle:
+                np.random.default_rng(self.seed + 7919 * epoch).shuffle(order)
+            for uid in order[wid::nw]:
+                item = build_user(uid=int(uid), rng=rng, **self.a)
+                if item is not None:
+                    yield item
+            epoch += 1
+            if not self.loop:
+                return
+
+
+def make_loader(stream, workers):
+    return torch.utils.data.DataLoader(
+        stream, batch_size=None, num_workers=workers, prefetch_factor=4 if workers else None,
+        persistent_workers=bool(workers),
+    )  # fmt: skip
+
+
+class LaneBatcher:
+    """Lays user streams side by side into [B, L] batches."""
+
+    KEYS = ("num", "cat", "rating", "ldur", "kind")
+
+    def __init__(self, loader, B, L):
+        self.it, self.B, self.L = iter(loader), B, L
+        self.lane = [None] * B
+        self.pos = [0] * B
+        self.done = False
+
+    def _next_user(self):
+        if self.done:
+            return None
+        try:
+            return next(self.it)
+        except StopIteration:
+            self.done = True
+            return None
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        B, L = self.B, self.L
+        num = torch.zeros(B, L, F_NUM_IN, dtype=torch.float16)
+        cat = torch.zeros(B, L, F_CAT_IN, dtype=torch.uint8)
+        rating = torch.ones(B, L, dtype=torch.uint8)
+        ldur = torch.zeros(B, L, dtype=torch.float16)
+        kind = torch.zeros(B, L, dtype=torch.uint8)
+        uw = torch.zeros(B, dtype=torch.float32)
+        reset = torch.zeros(B, dtype=torch.bool)
+        meta = []
+        for b in range(B):
+            if self.lane[b] is None:
+                self.lane[b] = self._next_user()
+                self.pos[b] = 0
+                reset[b] = True
+            u = self.lane[b]
+            if u is None:
+                continue
+            p = self.pos[b]
+            m = min(L, len(u["kind"]) - p)
+            num[b, :m] = u["num"][p : p + m]
+            cat[b, :m] = u["cat"][p : p + m]
+            rating[b, :m] = u["rating"][p : p + m]
+            ldur[b, :m] = u["ldur"][p : p + m]
+            kind[b, :m] = u["kind"][p : p + m]
+            uw[b] = u["n_long"]
+            meta.append((b, u, p, m))
+            self.pos[b] = p + m
+            if self.pos[b] >= len(u["kind"]):
+                self.lane[b] = None
+        if not meta:
+            raise StopIteration
+        return dict(num=num, cat=cat, rating=rating, ldur=ldur, kind=kind, n_long=uw, reset=reset, meta=meta)
