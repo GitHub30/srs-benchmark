@@ -82,6 +82,7 @@ def main():
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--val-every", type=int, default=1000)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--split-seed", type=int, default=0, help="seed of the train/validation user split")
     ap.add_argument("--resume", default=None)
     ap.add_argument("--threads", type=int, default=0)
     ap.add_argument("--ema", type=float, default=0.0, help="decay of the weight average used for evaluation (0 = off)")
@@ -95,7 +96,7 @@ def main():
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     users = parse_users(a.train)
-    rng = np.random.default_rng(a.seed)
+    rng = np.random.default_rng(a.split_seed)
     if a.val:
         val_users = parse_users(a.val)
     else:
