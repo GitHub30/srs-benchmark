@@ -23,7 +23,8 @@ TARGETS = ("rating", "ldur", "kind")
 
 
 def run(model, batch, state):
-    return model(batch["num"], batch["cat"].long(), state, batch["rating"].long(), batch["ldur"], batch["kind"], batch["ids"])
+    return model(batch["num"], batch["cat"].long(), state, batch["rating"].long(), batch["ldur"], batch["kind"],
+                 batch["ids"], batch["hist"])  # fmt: skip
 
 
 def parse_users(s):
@@ -102,7 +103,9 @@ def main():
     ap.add_argument("--heads", type=int, default=4)
     ap.add_argument("--d-att", type=int, default=256)
     ap.add_argument("--fb", type=int, default=0, help="width of the error-feedback stage (0 = off)")
-    ap.add_argument("--w-aux", type=float, default=0.5, help="weight of the first-stage loss when --fb is on")
+    ap.add_argument("--mem", type=int, default=0, help="width of a card-memory record (0 = off)")
+    ap.add_argument("--d-read", type=int, default=256, help="width of the card-memory reader")
+    ap.add_argument("--w-aux", type=float, default=0.5, help="weight of the first-stage loss (with --fb / --mem)")
     a = ap.parse_args()
 
     torch.manual_seed(a.seed)
@@ -126,7 +129,8 @@ def main():
     (out / "args.json").write_text(json.dumps({**vars(a), "val_users": val_users}))
     print(f"train users {len(users)}  val users {len(val_users)}  device {dev}", flush=True)
 
-    mk = dict(d=a.d, layers=a.layers, d_in=a.d_in, dropout=a.dropout, rnn=a.rnn, fb=a.fb, att=a.att, heads=a.heads, d_att=a.d_att)
+    mk = dict(d=a.d, layers=a.layers, d_in=a.d_in, dropout=a.dropout, rnn=a.rnn, fb=a.fb, att=a.att, heads=a.heads,
+              d_att=a.d_att, mem=a.mem, d_read=a.d_read, mem_w=a.window)  # fmt: skip
     if a.feat == 2:
         mk.update(fnum=F_NUM, fcat=F_CAT)
     model = Net(**mk).to(dev)
@@ -252,13 +256,13 @@ def main():
                 if raw_rows is not None:
                     rec_rows["raw_rows"] = {r["user"]: r["metrics"] for r in raw_rows}
                 f.write(json.dumps(rec_rows) + "\n")
-            ck = {"model": model.state_dict(), "cfg": model.cfg, "step": step + 1, "opt": opt.state_dict()}
+            ck = {"model": model.state_dict(), "cfg": model.cfg, "step": step + 1, "opt": opt.state_dict(), "L": a.L}
             if ema is not None:
                 ck["ema"] = ema.state_dict()
             torch.save(ck, out / "last.pt")
             if sm["LogLoss"] < best:
                 best = sm["LogLoss"]
-                torch.save({"model": net.state_dict(), "cfg": model.cfg, "step": step + 1}, out / "best.pt")
+                torch.save({"model": net.state_dict(), "cfg": model.cfg, "step": step + 1, "L": a.L}, out / "best.pt")
 
 
 if __name__ == "__main__":

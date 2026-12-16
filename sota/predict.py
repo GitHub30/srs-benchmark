@@ -58,7 +58,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--save-logits", action="store_true")
     ap.add_argument("--B", type=int, default=64)
-    ap.add_argument("--L", type=int, default=4096)
+    ap.add_argument("--L", type=int, default=0, help="chunk length (default: 4096, or the training length for attention models)")
     ap.add_argument("--workers", type=int, default=8)
     a = ap.parse_args()
     out = Path(a.out)
@@ -87,6 +87,9 @@ def main():
             m = Net(**ck["cfg"]).to(dev)
             m.load_state_dict(ck["model"])
             models.append(m.eval())
+            if m.att and not a.L:
+                a.L = ck.get("L", 512)
+        a.L = a.L or 4096
         loader = make_loader(UserStream(a.data, users, cache_dir=a.cache), a.workers)
         it = stream_logits(models, loader, a.B, a.L, dev, dev.type == "cuda")
 

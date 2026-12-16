@@ -25,6 +25,8 @@ torch.multiprocessing.set_sharing_strategy("file_system")
 F_NUM_IN = F_NUM + 1  # + log duration of the previous review
 F_CAT_IN = F_CAT + 1  # + rating of the previous review
 KIND_NONE, KIND_LONG, KIND_SHORT = 0, 1, 2
+K_CARD, K_SIB = 16, 2  # pointers to earlier reviews of the same card / of its sibling cards
+N_HIST = K_CARD + K_SIB
 
 
 def cached_raw(data_dir, uid, cache_dir=None):
@@ -50,6 +52,41 @@ def _new_mask(card, valid):
         out[t] = not seen[card[t]]
         if valid[t]:
             seen[card[t]] = True
+    return out
+
+
+@njit(cache=True, nogil=True)
+def _hist_index(card, note, s0, e0, KC, KS):
+    """For reviews [s0, e0): positions (in the user's stream) of the previous ``KC`` reviews
+    of the same card, most recent first, and of the last ``KS`` reviews of *other* cards of
+    the same note.  -1 = none.  Every pointer of review t is < t."""
+    nc = card.max() + 1
+    nn = note.max() + 1
+    last = np.full((nc, KC), -1, np.int32)
+    RS = KS + 2
+    sib_i = np.full((nn, RS), -1, np.int32)  # recent reviews of the note, most recent first
+    sib_c = np.full((nn, RS), -1, np.int32)
+    out = np.full((e0 - s0, KC + KS), -1, np.int32)
+    for t in range(e0):
+        c = card[t]
+        nt = note[t]
+        if t >= s0:
+            for k in range(KC):
+                out[t - s0, k] = last[c, k]
+            j = 0
+            for k in range(RS):
+                if j < KS and sib_i[nt, k] >= 0 and sib_c[nt, k] != c:
+                    out[t - s0, KC + j] = sib_i[nt, k]
+                    j += 1
+        for k in range(KC - 1, 0, -1):
+            last[c, k] = last[c, k - 1]
+        last[c, 0] = t
+        if sib_c[nt, 0] != c:  # consecutive reviews of one card take a single slot
+            for k in range(RS - 1, 0, -1):
+                sib_i[nt, k] = sib_i[nt, k - 1]
+                sib_c[nt, k] = sib_c[nt, k - 1]
+        sib_i[nt, 0] = t
+        sib_c[nt, 0] = c
     return out
 
 
@@ -105,9 +142,10 @@ def build_user(data_dir, uid, align_dir=None, cache_dir=None, window=None, burn=
     kind[:nb] = KIND_NONE  # state is cold at a mid-history start: do not score it
     ids = np.stack(
         [raw["card"][s:e], raw["note"][s:e], raw["deck"][s:e], raw["preset"][s:e], raw["day"][s:e], np.arange(s, e)], 1
-    ).astype(np.int32)  # identities and time stamps, used only by the attention memory
+    ).astype(np.int32)  # identities and time stamps, used only by the attention / card memory
     out.update(
         ids=torch.from_numpy(ids),
+        hist=torch.from_numpy(_hist_index(raw["card"], raw["note"], s, e, K_CARD, K_SIB)),
         num=torch.from_numpy(num),
         cat=torch.from_numpy(cat),
         rating=torch.from_numpy(np.clip(rating[s:e], 1, 4).astype(np.uint8)),
@@ -181,6 +219,8 @@ class LaneBatcher:
         ldur = torch.zeros(B, L, dtype=torch.float16)
         kind = torch.zeros(B, L, dtype=torch.uint8)
         ids = torch.zeros(B, L, 6, dtype=torch.int32)
+        ids[..., 5] = -1  # position in the user's stream; -1 = padding
+        hist = torch.full((B, L, N_HIST), -1, dtype=torch.int32)
         uw = torch.zeros(B, dtype=torch.float32)
         reset = torch.zeros(B, dtype=torch.bool)
         meta = []
@@ -200,6 +240,7 @@ class LaneBatcher:
             ldur[b, :m] = u["ldur"][p : p + m]
             kind[b, :m] = u["kind"][p : p + m]
             ids[b, :m] = u["ids"][p : p + m]
+            hist[b, :m] = u["hist"][p : p + m]
             uw[b] = u["n_long"]
             meta.append((b, u, p, m))
             self.pos[b] = p + m
@@ -207,7 +248,8 @@ class LaneBatcher:
                 self.lane[b] = None
         if not meta:
             raise StopIteration
-        return dict(num=num, cat=cat, rating=rating, ldur=ldur, kind=kind, ids=ids, n_long=uw, reset=reset, meta=meta)
+        return dict(num=num, cat=cat, rating=rating, ldur=ldur, kind=kind, ids=ids, hist=hist, n_long=uw, reset=reset,
+                    meta=meta)  # fmt: skip
 
 
 class LaneStream(torch.utils.data.IterableDataset):

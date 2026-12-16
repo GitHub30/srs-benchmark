@@ -4,7 +4,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .data import F_CAT_IN, F_NUM_IN, KIND_LONG, KIND_SHORT
+from .data import F_CAT_IN, F_NUM_IN, K_CARD, K_SIB, KIND_LONG, KIND_SHORT
 from .features import CAT_CARD
 
 CAT_CARD_IN = CAT_CARD + [5]  # + previous review's rating (0 = none)
@@ -65,11 +65,12 @@ def feedback(o, rating, ldur, kind):
 
 class Net(nn.Module):
     def __init__(self, d=512, layers=2, d_in=384, dropout=0.0, emb=6, rnn="gru", fb=0, att=0, heads=4, d_att=256,
-                 fnum=166, fcat=16):  # fmt: skip
+                 fnum=166, fcat=16, mem=0, d_read=256, mem_w=131072):  # fmt: skip
         super().__init__()
         self.cfg = dict(d=d, layers=layers, d_in=d_in, dropout=dropout, emb=emb, rnn=rnn, fb=fb, att=att, heads=heads,
-                        d_att=d_att, fnum=fnum, fcat=fcat)  # fmt: skip
+                        d_att=d_att, fnum=fnum, fcat=fcat, mem=mem, d_read=d_read, mem_w=mem_w)  # fmt: skip
         self.fb, self.att, self.heads = fb, att, heads
+        self.mem, self.mem_w = mem, mem_w
         # the model reads the first `fnum` numeric / `fcat` categorical features (features added
         # later sit behind them) plus the previous review's duration / rating in the last column
         self.fnum, self.fcat = fnum, fcat
@@ -90,10 +91,21 @@ class Net(nn.Module):
             self.v = nn.Linear(dc + N_ANS, d_att)
             self.o = nn.Sequential(nn.Linear(d_att, d_att), nn.GELU())
             self.g2 = nn.GRU(d + d_att, d, batch_first=True)
+        elif mem:
+            # recurrent layer -> a record of every answered review (what the model expected, what
+            # happened) -> each review reads the records of the earlier reviews of its card and
+            # of its sibling cards -> recurrent layer
+            self.g1 = nn.GRU(d_in, d, batch_first=True)
+            self.head1 = nn.Sequential(nn.Linear(d + d_in, d // 2), nn.GELU(), nn.Linear(d // 2, 6))
+            self.rec = nn.Linear(d + d_in + N_ANS + FB_DIM, mem)
+            self.rd = nn.GRU(mem + 3, d_read, batch_first=True)
+            self.sib = nn.Sequential(nn.Linear(K_SIB * (mem + 3), d_read // 2), nn.GELU())
+            self.g2 = nn.GRU(d + d_read + d_read // 2, d, batch_first=True)
         else:
             self.rnn = cls(d_in, d, num_layers=layers, batch_first=True, dropout=dropout)
+        extra = d_att if att else (d_read + d_read // 2 if mem else 0)
         self.head = nn.Sequential(
-            nn.Linear(d + d_in + (d_att if att else 0), d), nn.GELU(), nn.Dropout(dropout), nn.Linear(d, d // 2),
+            nn.Linear(d + d_in + extra, d), nn.GELU(), nn.Dropout(dropout), nn.Linear(d, d // 2),
             nn.GELU(), nn.Linear(d // 2, 6),
         )  # fmt: skip
         if fb:
@@ -139,7 +151,61 @@ class Net(nn.Module):
         }
         return a, mem
 
-    def forward(self, num, cat, state=None, rating=None, ldur=None, kind=None, ids=None):
+    def _read(self, rec, st, ids, hist):
+        """Card memory.  ``rec`` [B,L,D] is the record of every review of this chunk; records of
+        earlier chunks live in a per-lane ring buffer addressed by the review's position in the
+        user's stream.  ``hist`` [B,L,K] points at the earlier reviews each review may read."""
+        B, L, K = hist.shape
+        D, W = rec.shape[-1], self.mem_w
+        idx, day = ids[..., 5].long(), ids[..., 4].long()
+        if "bank" in st:
+            bank, bidx, bday = st["bank"], st["bidx"], st["bday"]
+        else:  # slot W collects the writes of padded positions
+            bank = rec.new_zeros(B, W + 1, D)
+            bidx = idx.new_full((B, W + 1), -1)
+            bday = idx.new_zeros(B, W + 1)
+        g = hist.long().view(B, L * K)
+        has = g >= 0
+        local = g - idx[:, :1]  # position inside this chunk, if not negative
+        inc = has & (local >= 0)
+        gc = g.clamp(min=0)
+        slot = gc % W
+        ex = lambda i: i.unsqueeze(-1).expand(-1, -1, D)  # noqa: E731
+        ok_bank = has & ~inc & (bidx.gather(1, slot) == gc)
+        lc = local.clamp(0, L - 1)
+        R = torch.where(inc.unsqueeze(-1), rec.gather(1, ex(lc)), bank.gather(1, ex(slot)).to(rec.dtype))
+        rday = torch.where(inc, day.gather(1, lc), bday.gather(1, slot))
+        di = (idx.unsqueeze(-1) - gc.view(B, L, K)).clamp(min=0)
+        # a record more than W reviews back may or may not have been overwritten, depending on
+        # where the chunks start: never use it, so that the result does not depend on chunking
+        ok = ((inc | ok_bank).view(B, L, K) & (di <= W)).unsqueeze(-1)
+        di = di.float()
+        dd = (day.unsqueeze(-1) - rday.view(B, L, K)).clamp(min=0).float()
+        tf = torch.stack([torch.log1p(dd) / 8.0, torch.log1p(di) / 12.0], -1).to(rec.dtype)
+        okf = ok.to(rec.dtype)
+        X = torch.cat([R.view(B, L, K, D) * okf, tf * okf, okf], -1)
+        # the card's own history, oldest first, summarised by a small recurrent reader.  The
+        # readable records of a card are always its most recent ones (a prefix of the pointer
+        # list), so only those steps are run: reviews without any are skipped altogether.
+        n_ok = ok[:, :, :K_CARD, 0].sum(-1).view(B * L)
+        sel = (n_ok > 0).nonzero().squeeze(-1)
+        e_card = rec.new_zeros(B * L, self.rd.hidden_size)
+        if len(sel):
+            n_sel = n_ok[sel]
+            order = (n_sel.unsqueeze(-1) - 1 - torch.arange(K_CARD, device=rec.device)).clamp(min=0)
+            xc = X.view(B * L, K, D + 3)[sel, :K_CARD].gather(1, order.unsqueeze(-1).expand(-1, -1, D + 3))
+            packed = nn.utils.rnn.pack_padded_sequence(xc, n_sel.cpu(), batch_first=True, enforce_sorted=False)
+            e_card = e_card.index_copy(0, sel, self.rd(packed)[1][0].to(e_card.dtype))
+        e_card = e_card.view(B, L, -1)
+        e_sib = self.sib(X[:, :, K_CARD:].reshape(B, L, K_SIB * (D + 3)))
+        with torch.no_grad():
+            w = torch.where(idx >= 0, idx % W, torch.full_like(idx, W))
+            bank.scatter_(1, ex(w), rec.detach().to(bank.dtype))
+            bidx.scatter_(1, w, idx)
+            bday.scatter_(1, w, day)
+        return torch.cat([e_card, e_sib], -1), {"bank": bank, "bidx": bidx, "bday": bday}
+
+    def forward(self, num, cat, state=None, rating=None, ldur=None, kind=None, ids=None, hist=None):
         """num [B,L,F] float, cat [B,L,Fc] long -> (out [B,L,6], state, first-stage out or None).
 
         out[..., 0] recall logit, out[..., 1:5] rating logits, out[..., 5] log-duration.
@@ -157,6 +223,17 @@ class Net(nn.Module):
             h2, s2 = self.g2(torch.cat([h1, a], dim=-1), st.get("g2"))
             out = self.head(torch.cat([self.drop(h2), z, a], dim=-1)).float()
             return out, {"g1": s1, "g2": s2, **mem}, None
+        if self.mem:
+            st = state or {}
+            h1, s1 = self.g1(z, st.get("g1"))
+            hz = torch.cat([self.drop(h1), z], dim=-1)
+            o1 = self.head1(hz).float()
+            ans = torch.cat([answer_feats(rating, ldur, kind), feedback(o1.detach(), rating, ldur, kind)], -1)
+            rec = torch.tanh(self.rec(torch.cat([hz, ans.to(hz.dtype)], dim=-1)))
+            e, bank = self._read(rec, st, ids, hist)
+            h2, s2 = self.g2(torch.cat([h1, e], dim=-1), st.get("g2"))
+            out = self.head(torch.cat([self.drop(h2), z, e], dim=-1)).float()
+            return out, {"g1": s1, "g2": s2, **bank}, o1
         if not self.fb:
             h, state = self.rnn(z, state)
             return self.head(torch.cat([self.drop(h), z], dim=-1)).float(), state, None
@@ -177,7 +254,12 @@ def reset_state(state, reset):
     if state is None:
         return None
     if isinstance(state, dict):
-        return {k: reset_state(v, reset) for k, v in state.items()}
+        out = {}
+        for k, v in state.items():
+            if k == "bidx":  # card memory: forget the previous user's records
+                v[reset] = -1
+            out[k] = v if k in ("bank", "bidx", "bday") else reset_state(v, reset)
+        return out
     if isinstance(state, tuple):
         return tuple(reset_state(v, reset) for v in state)
     keep = (~reset).to(state.dtype)
