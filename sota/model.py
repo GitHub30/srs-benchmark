@@ -38,6 +38,7 @@ class Net(nn.Module):
         self.embs = nn.ModuleList(nn.Embedding(c, emb) for c in CAT_CARD_IN)
         f = F_NUM_IN + emb * F_CAT_IN
         self.inp = nn.Sequential(nn.Linear(f, d_in), nn.GELU(), nn.Linear(d_in, d_in), nn.GELU())
+        self.drop = nn.Dropout(dropout)
         cls = nn.GRU if rnn == "gru" else nn.LSTM
         self.rnn = cls(d_in, d, num_layers=layers, batch_first=True, dropout=dropout)
         self.head = nn.Sequential(
@@ -66,19 +67,19 @@ class Net(nn.Module):
         """
         x = ((num.float() - self.mu) / self.sd).clamp(-8, 8)
         e = [emb(cat[..., i]) for i, emb in enumerate(self.embs)]
-        z = self.inp(torch.cat([x] + e, dim=-1))
+        z = self.drop(self.inp(torch.cat([x] + e, dim=-1)))
         if not self.fb:
             h, state = self.rnn(z, state)
-            return self.head(torch.cat([h, z], dim=-1)).float(), state, None
+            return self.head(torch.cat([self.drop(h), z], dim=-1)).float(), state, None
         st = state or {}
         h, sa = self.rnn(z, st.get("a"))
-        hz = torch.cat([h, z], dim=-1)
+        hz = torch.cat([self.drop(h), z], dim=-1)
         o1 = self.head(hz).float()
         f = feedback(o1.detach(), rating, ldur, kind)
         prev = st["f"] if "f" in st else f.new_zeros(f.shape[0], FB_DIM)
         f_in = torch.cat([prev.unsqueeze(1), f[:, :-1]], dim=1)
         h2, sb = self.rnn2(self.fb_in(torch.cat([hz, f_in.to(hz.dtype)], dim=-1)), st.get("b"))
-        out = o1 + self.head2(torch.cat([h2, hz], dim=-1)).float()
+        out = o1 + self.head2(torch.cat([self.drop(h2), hz], dim=-1)).float()
         return out, {"a": sa, "b": sb, "f": f[:, -1]}, o1
 
 

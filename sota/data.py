@@ -35,9 +35,20 @@ def cached_raw(data_dir, uid, cache_dir=None):
     return raw
 
 
-def build_user(data_dir, uid, align_dir=None, cache_dir=None, window=None, burn=0, rng=None):
+def thin(raw, rng, lo=0.5):
+    """Training augmentation: keep a random subset of the user's cards (all reviews of a
+    kept card stay), i.e. pretend the user studied only part of the collection."""
+    nc = int(raw["card"].max()) + 1
+    keep = rng.random(nc) < rng.uniform(lo, 1.0)
+    m = keep[raw["card"]]
+    return {k: v[m] for k, v in raw.items()}
+
+
+def build_user(data_dir, uid, align_dir=None, cache_dir=None, window=None, burn=0, rng=None, aug=0.0):
     """Features and targets of one user (optionally a random window of it)."""
     raw = cached_raw(data_dir, uid, cache_dir)
+    if aug > 0 and len(raw["card"]) and rng.random() < aug:
+        raw = thin(raw, rng)
     n = len(raw["card"])
     if n == 0:
         return None
@@ -87,8 +98,8 @@ def build_user(data_dir, uid, align_dir=None, cache_dir=None, window=None, burn=
 
 class UserStream(torch.utils.data.IterableDataset):
     def __init__(self, data_dir, users, align_dir=None, cache_dir=None, window=None,
-                 burn=0, shuffle=False, loop=False, seed=0):  # fmt: skip
-        self.a = dict(data_dir=data_dir, align_dir=align_dir, cache_dir=cache_dir, window=window, burn=burn)
+                 burn=0, shuffle=False, loop=False, seed=0, aug=0.0):  # fmt: skip
+        self.a = dict(data_dir=data_dir, align_dir=align_dir, cache_dir=cache_dir, window=window, burn=burn, aug=aug)
         self.users, self.shuffle, self.loop, self.seed = list(users), shuffle, loop, seed
 
     def __iter__(self):

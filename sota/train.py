@@ -26,6 +26,8 @@ def run(model, batch, state):
 
 
 def parse_users(s):
+    if s.endswith(".json"):
+        return json.loads(Path(s).read_text())
     out = []
     for part in s.split(","):
         a, _, b = part.partition("-")
@@ -92,6 +94,8 @@ def main():
     ap.add_argument("--resume", default=None)
     ap.add_argument("--threads", type=int, default=0)
     ap.add_argument("--ema", type=float, default=0.0, help="decay of the weight average used for evaluation (0 = off)")
+    ap.add_argument("--exclude", default=None, help="users never used for training or validation")
+    ap.add_argument("--aug", type=float, default=0.0, help="probability of thinning a training user's cards")
     ap.add_argument("--fb", type=int, default=0, help="width of the error-feedback stage (0 = off)")
     ap.add_argument("--w-aux", type=float, default=0.5, help="weight of the first-stage loss when --fb is on")
     a = ap.parse_args()
@@ -104,6 +108,9 @@ def main():
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     users = parse_users(a.train)
+    if a.exclude:
+        ex = set(parse_users(a.exclude))
+        users = [u for u in users if u not in ex]
     rng = np.random.default_rng(a.split_seed)
     if a.val:
         val_users = parse_users(a.val)
@@ -152,7 +159,7 @@ def main():
         return a.lr * (0.02 + 0.98 * 0.5 * (1 + math.cos(math.pi * min(q, 1.0))))
 
     train_stream = UserStream(a.data, users, cache_dir=a.cache, window=a.window, burn=a.burn,
-                              shuffle=True, loop=True, seed=a.seed + start)  # fmt: skip
+                              shuffle=True, loop=True, seed=a.seed + start, aug=a.aug)  # fmt: skip
     lanes = lane_batches(train_stream, a.B, a.L, a.workers)
     val_stream = UserStream(a.data, val_users, align_dir=a.align, cache_dir=a.cache)
     ema = None
@@ -230,6 +237,8 @@ def main():
             print("VAL", json.dumps(rec), flush=True)
             log.write(json.dumps(rec) + "\n")
             log.flush()
+            with open(out / "val_rows.jsonl", "a") as f:  # per-user results of every validation
+                f.write(json.dumps({"step": step + 1, "rows": {r["user"]: r["metrics"] for r in rows}}) + "\n")
             ck = {"model": model.state_dict(), "cfg": model.cfg, "step": step + 1, "opt": opt.state_dict()}
             if ema is not None:
                 ck["ema"] = ema.state_dict()
