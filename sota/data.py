@@ -25,8 +25,10 @@ torch.multiprocessing.set_sharing_strategy("file_system")
 F_NUM_IN = F_NUM + 1  # + log duration of the previous review
 F_CAT_IN = F_CAT + 1  # + rating of the previous review
 KIND_NONE, KIND_LONG, KIND_SHORT = 0, 1, 2
-K_CARD, K_SIB = 16, 2  # pointers to earlier reviews of the same card / of its sibling cards
-N_HIST = K_CARD + K_SIB
+# pointers to earlier reviews: of the same card, of its sibling cards, of the two cards created
+# right before / after it
+K_CARD, K_SIB, K_NB = 16, 2, 2
+N_HIST = K_CARD + K_SIB + K_NB
 
 
 def cached_raw(data_dir, uid, cache_dir=None):
@@ -58,21 +60,26 @@ def _new_mask(card, valid):
 @njit(cache=True, nogil=True)
 def _hist_index(card, note, s0, e0, KC, KS):
     """For reviews [s0, e0): positions (in the user's stream) of the previous ``KC`` reviews
-    of the same card, most recent first, and of the last ``KS`` reviews of *other* cards of
-    the same note.  -1 = none.  Every pointer of review t is < t."""
+    of the same card, most recent first, of the last ``KS`` reviews of *other* cards of the
+    same note, and of the latest review of the two cards with the adjacent ids (created right
+    before / after this one).  -1 = none.  Every pointer of review t is < t."""
     nc = card.max() + 1
     nn = note.max() + 1
     last = np.full((nc, KC), -1, np.int32)
     RS = KS + 2
     sib_i = np.full((nn, RS), -1, np.int32)  # recent reviews of the note, most recent first
     sib_c = np.full((nn, RS), -1, np.int32)
-    out = np.full((e0 - s0, KC + KS), -1, np.int32)
+    out = np.full((e0 - s0, KC + KS + 2), -1, np.int32)
     for t in range(e0):
         c = card[t]
         nt = note[t]
         if t >= s0:
             for k in range(KC):
                 out[t - s0, k] = last[c, k]
+            if c > 0:
+                out[t - s0, KC + KS] = last[c - 1, 0]
+            if c + 1 < nc:
+                out[t - s0, KC + KS + 1] = last[c + 1, 0]
             j = 0
             for k in range(RS):
                 if j < KS and sib_i[nt, k] >= 0 and sib_c[nt, k] != c:

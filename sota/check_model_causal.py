@@ -18,10 +18,11 @@ def main():
     ap.add_argument("--fb", type=int, default=64)
     ap.add_argument("--att", type=int, default=0)
     ap.add_argument("--mem", type=int, default=0)
+    ap.add_argument("--k-other", type=int, default=4)
     ap.add_argument("--mem-w", type=int, default=64, help="ring size; below 80 some records get overwritten")
     a = ap.parse_args()
     torch.manual_seed(0)
-    net = Net(d=48, layers=2, d_in=32, fb=a.fb, att=a.att, d_att=32, mem=a.mem, d_read=24, mem_w=a.mem_w).eval()
+    net = Net(d=48, layers=2, d_in=32, fb=a.fb, att=a.att, d_att=32, mem=a.mem, d_read=24, mem_w=a.mem_w, k_other=a.k_other).eval()
     if a.fb and not a.att and not a.mem:  # the correction head starts at zero: give it weights so that it matters
         torch.nn.init.normal_(net.head2[-1].weight, std=0.5)
     B, L, t = 3, 40, 17

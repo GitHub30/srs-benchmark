@@ -105,8 +105,10 @@ def main():
     ap.add_argument("--fb", type=int, default=0, help="width of the error-feedback stage (0 = off)")
     ap.add_argument("--mem", type=int, default=0, help="width of a card-memory record (0 = off)")
     ap.add_argument("--d-read", type=int, default=256, help="width of the card-memory reader")
+    ap.add_argument("--k-other", type=int, default=4, help="memory pointers besides the own card: 2 siblings (+ 2 neighbours)")
     ap.add_argument("--w-aux", type=float, default=0.5, help="weight of the first-stage loss (with --fb / --mem)")
     ap.add_argument("--w-ahead", type=float, default=0.0, help="weight of the next-review-of-the-card task (0 = off)")
+    ap.add_argument("--val-raw", action="store_true", help="with --ema: also validate the un-averaged weights")
     a = ap.parse_args()
 
     torch.manual_seed(a.seed)
@@ -131,7 +133,8 @@ def main():
     print(f"train users {len(users)}  val users {len(val_users)}  device {dev}", flush=True)
 
     mk = dict(d=a.d, layers=a.layers, d_in=a.d_in, dropout=a.dropout, rnn=a.rnn, fb=a.fb, att=a.att, heads=a.heads,
-              d_att=a.d_att, mem=a.mem, d_read=a.d_read, mem_w=a.window, ahead=int(a.w_ahead > 0))  # fmt: skip
+              d_att=a.d_att, mem=a.mem, d_read=a.d_read, mem_w=a.window, ahead=int(a.w_ahead > 0),
+              k_other=a.k_other)  # fmt: skip
     if a.feat == 2:
         mk.update(fnum=F_NUM, fcat=F_CAT)
     model = Net(**mk).to(dev)
@@ -253,7 +256,7 @@ def main():
             sm = summarize(rows)
             rec = {"step": step + 1, **sm, "minutes": (time.time() - t0) / 60}
             raw_rows = None
-            if ema is not None:  # also the un-averaged weights, comparable with runs without --ema
+            if ema is not None and a.val_raw:  # also the un-averaged weights, comparable with runs without --ema
                 raw_rows = [user_metrics(u, y_, p_, b_) for u, (y_, p_, b_) in vl(model).items() if len(y_)]
                 rec["raw"] = summarize(raw_rows)
             print("VAL", json.dumps(rec), flush=True)
