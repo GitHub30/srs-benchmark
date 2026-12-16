@@ -22,6 +22,7 @@ I128, I512 = 3, 4
 N_HL = len(HALF_LIVES)
 N_ED_BUCKETS = 24
 PRIOR = 0.85
+BLOCKS = (4, 16, 64, 256, 1024)  # neighbourhood sizes in card-id / note-id / introduction order
 
 # FSRS-6 default parameters (used only as a fixed, untrained memory-state feature)
 FSRS6_W = np.array(
@@ -63,16 +64,20 @@ def _names():
     for c in ("ed", "nlong", "state", "lapse", "lastr", "fsrs"):
         num += [f"cond_{c}_y", f"cond_{c}_n"]
     num += ["u_n_cards", "u_new_frac", "d_n_cards", "d_rank"]
+    for o in ("cid", "nid", "intro"):
+        for b in BLOCKS:
+            num += [f"blk_{o}{b}_res", f"blk_{o}{b}_n"]
     cat += ["state", "first_rating", "lastday_first_rating", "sib_last_rating"]
     for k in range(K_HIST):
         cat += [f"h{k}_rating", f"h{k}_state"]
+    cat += ["dow"]
     return num, cat
 
 
 NUM_NAMES, CAT_NAMES = _names()
 F_NUM, F_CAT = len(NUM_NAMES), len(CAT_NAMES)
 # cardinality of each categorical feature (codes are 0..card-1, 0 = "none")
-CAT_CARD = [6, 5, 5, 5] + [5, 6] * K_HIST
+CAT_CARD = [6, 5, 5, 5] + [5, 6] * K_HIST + [8]
 
 
 def load_user(data_dir, uid):
@@ -168,6 +173,12 @@ def _compute(card, note, deck, preset, day, rating, state, dur, ed, es, w, F_NUM
     c_h_num = np.zeros((nc, K, 3), np.float32)
     c_h_cat = np.zeros((nc, K, 2), np.uint8)
     c_last_long_r = np.zeros(nc, np.int8)
+    c_res = np.zeros(nc, np.float64)  # sum of (y - FSRS R) over the card's own long-term reviews
+    c_intro = np.zeros(nc, np.int64)  # the card was the c_intro-th card the user started
+    n_res = np.zeros(nn_, np.float64)
+    NBS = len(BLOCKS)
+    b_res = np.zeros((3, NBS, max(nc, nn_) // BLOCKS[0] + 2), np.float64)
+    b_cnt = np.zeros((3, NBS, max(nc, nn_) // BLOCKS[0] + 2), np.float64)
     # ---- note state
     n_cards = np.zeros(nn_, np.int32)
     n_nlong = np.zeros(nn_, np.int32)
@@ -361,6 +372,18 @@ def _compute(card, note, deck, preset, day, rating, state, dur, ed, es, w, F_NUM
             x[j] = g_n_cards[0] / (t + 1.0); j += 1
             x[j] = np.log1p(float(g_n_cards[gids[1]])); j += 1
             x[j] = np.log1p(float(deck[t])); j += 1
+            # ---------------- neighbourhood: *other* cards with close ids (cards created
+            # together) or introduced around the same time -- how are they doing vs FSRS?
+            io = u_new if new else c_intro[c]
+            for o in range(3):
+                idv = c if o == 0 else (nt if o == 1 else io)
+                own_r = n_res[nt] if o == 1 else c_res[c]
+                own_n = float(n_nlong[nt]) if o == 1 else float(c_nlong[c])
+                for q in range(NBS):
+                    bi = idv // BLOCKS[q]
+                    bn = b_cnt[o, q, bi] - own_n
+                    x[j] = (b_res[o, q, bi] - own_r) / (bn + 2.0); j += 1
+                    x[j] = np.log1p(max(bn, 0.0)); j += 1
             # ---------------- categorical
             cc = C[t - s0]
             cc[0] = min(max(int(state[t]), 0), 4) + 1
@@ -370,6 +393,7 @@ def _compute(card, note, deck, preset, day, rating, state, dur, ed, es, w, F_NUM
             for k in range(K):
                 cc[4 + 2 * k] = c_h_cat[c, k, 0]
                 cc[5 + 2 * k] = c_h_cat[c, k, 1]
+            cc[4 + 2 * K] = dy % 7 + 1
 
         # =========================================================== update
         r = int(rating[t])
@@ -414,6 +438,7 @@ def _compute(card, note, deck, preset, day, rating, state, dur, ed, es, w, F_NUM
             g_n_cards[gids[1]] += 1
             g_n_cards[gids[2]] += 1
             n_cards[nt] += 1
+            c_intro[c] = u_new
             u_new += 1
         if c_last_day[c] != dy:
             c_last_day[c] = dy
@@ -431,6 +456,14 @@ def _compute(card, note, deck, preset, day, rating, state, dur, ed, es, w, F_NUM
             c_streak_f[c] += 1
             c_streak_s[c] = 0
         if long_:
+            res = y - R
+            for o in range(3):
+                idv = c if o == 0 else (nt if o == 1 else c_intro[c])
+                for q in range(NBS):
+                    b_res[o, q, idv // BLOCKS[q]] += res
+                    b_cnt[o, q, idv // BLOCKS[q]] += 1.0
+            c_res[c] += res
+            n_res[nt] += res
             c_nlong[c] += 1
             c_last_long_r[c] = r
             if r == 1:

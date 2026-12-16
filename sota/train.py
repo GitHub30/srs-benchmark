@@ -16,6 +16,7 @@ import torch.nn.functional as F
 
 from .common import summarize, user_metrics
 from .data import KIND_LONG, KIND_SHORT, LaneBatcher, UserStream, build_user, lane_batches, make_loader
+from .features import F_CAT, F_NUM
 from .model import Net, reset_state
 
 TARGETS = ("rating", "ldur", "kind")
@@ -96,6 +97,7 @@ def main():
     ap.add_argument("--ema", type=float, default=0.0, help="decay of the weight average used for evaluation (0 = off)")
     ap.add_argument("--exclude", default=None, help="users never used for training or validation")
     ap.add_argument("--aug", type=float, default=0.0, help="probability of thinning a training user's cards")
+    ap.add_argument("--feat", type=int, default=2, help="feature set: 1 = first 166/16 features, 2 = all")
     ap.add_argument("--att", type=int, default=0, help="size of the attention memory in reviews (0 = off)")
     ap.add_argument("--heads", type=int, default=4)
     ap.add_argument("--d-att", type=int, default=256)
@@ -125,6 +127,8 @@ def main():
     print(f"train users {len(users)}  val users {len(val_users)}  device {dev}", flush=True)
 
     mk = dict(d=a.d, layers=a.layers, d_in=a.d_in, dropout=a.dropout, rnn=a.rnn, fb=a.fb, att=a.att, heads=a.heads, d_att=a.d_att)
+    if a.feat == 2:
+        mk.update(fnum=F_NUM, fcat=F_CAT)
     model = Net(**mk).to(dev)
     print("parameters", sum(p.numel() for p in model.parameters()), flush=True)
     start = 0

@@ -64,14 +64,20 @@ def feedback(o, rating, ldur, kind):
 
 
 class Net(nn.Module):
-    def __init__(self, d=512, layers=2, d_in=384, dropout=0.0, emb=6, rnn="gru", fb=0, att=0, heads=4, d_att=256):
+    def __init__(self, d=512, layers=2, d_in=384, dropout=0.0, emb=6, rnn="gru", fb=0, att=0, heads=4, d_att=256,
+                 fnum=166, fcat=16):  # fmt: skip
         super().__init__()
-        self.cfg = dict(d=d, layers=layers, d_in=d_in, dropout=dropout, emb=emb, rnn=rnn, fb=fb, att=att, heads=heads, d_att=d_att)
+        self.cfg = dict(d=d, layers=layers, d_in=d_in, dropout=dropout, emb=emb, rnn=rnn, fb=fb, att=att, heads=heads,
+                        d_att=d_att, fnum=fnum, fcat=fcat)  # fmt: skip
         self.fb, self.att, self.heads = fb, att, heads
-        self.register_buffer("mu", torch.zeros(F_NUM_IN))
-        self.register_buffer("sd", torch.ones(F_NUM_IN))
-        self.embs = nn.ModuleList(nn.Embedding(c, emb) for c in CAT_CARD_IN)
-        f = F_NUM_IN + emb * F_CAT_IN
+        # the model reads the first `fnum` numeric / `fcat` categorical features (features added
+        # later sit behind them) plus the previous review's duration / rating in the last column
+        self.fnum, self.fcat = fnum, fcat
+        self.register_buffer("mu", torch.zeros(fnum + 1))
+        self.register_buffer("sd", torch.ones(fnum + 1))
+        cards = CAT_CARD_IN[:fcat] + CAT_CARD_IN[-1:]
+        self.embs = nn.ModuleList(nn.Embedding(c, emb) for c in cards)
+        f = fnum + 1 + emb * (fcat + 1)
         self.inp = nn.Sequential(nn.Linear(f, d_in), nn.GELU(), nn.Linear(d_in, d_in), nn.GELU())
         self.drop = nn.Dropout(dropout)
         cls = nn.GRU if rnn == "gru" else nn.LSTM
@@ -99,9 +105,12 @@ class Net(nn.Module):
             nn.init.zeros_(self.head2[-1].weight)
             nn.init.zeros_(self.head2[-1].bias)
 
+    def _cols(self, a, n):
+        return a if a.shape[-1] == n + 1 else torch.cat([a[..., :n], a[..., -1:]], -1)
+
     def set_norm(self, mu, sd):
-        self.mu.copy_(mu)
-        self.sd.copy_(sd.clamp(min=1e-3))
+        self.mu.copy_(self._cols(mu, self.fnum))
+        self.sd.copy_(self._cols(sd, self.fnum).clamp(min=1e-3))
 
     def _attend(self, h, z, st, rating, ldur, kind, ids):
         """Every review looks up earlier answered reviews of the same user: the ones before
@@ -137,6 +146,7 @@ class Net(nn.Module):
         With ``fb`` or ``att`` the answers (rating, ldur, kind) are needed too; they only
         ever reach the predictions of *later* reviews (see sota/check_model_causal.py).
         """
+        num, cat = self._cols(num, self.fnum), self._cols(cat, self.fcat)
         x = ((num.float() - self.mu) / self.sd).clamp(-8, 8)
         e = [emb(cat[..., i]) for i, emb in enumerate(self.embs)]
         z = self.drop(self.inp(torch.cat([x] + e, dim=-1)))

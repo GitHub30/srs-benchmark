@@ -23,6 +23,7 @@ def main():
     B, L, t = 3, 40, 17
     num = torch.randn(B, 2 * L, F_NUM_IN)
     cat = torch.stack([torch.randint(0, c, (B, 2 * L)) for c in CAT_CARD_IN], -1)
+    assert num.shape[-1] > net.fnum + 1  # the test model reads the first feature set only
     rating = torch.randint(1, 5, (B, 2 * L))
     ldur = torch.rand(B, 2 * L) * 3 + 7
     kind = torch.randint(0, 3, (B, 2 * L))
