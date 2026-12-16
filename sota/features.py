@@ -127,10 +127,11 @@ def _fsrs_r(t, s, w):
 
 
 @njit(cache=True)
-def _compute(card, note, deck, preset, day, rating, state, dur, ed, es, w, F_NUM, F_CAT):
+def _compute(card, note, deck, preset, day, rating, state, dur, ed, es, w, F_NUM, F_CAT, s0, e0):
+    """One causal pass over reviews [0, e0); features are written for reviews [s0, e0) only."""
     n = card.shape[0]
-    X = np.zeros((n, F_NUM), np.float32)
-    C = np.zeros((n, F_CAT), np.uint8)
+    X = np.zeros((e0 - s0, F_NUM), np.float32)
+    C = np.zeros((e0 - s0, F_CAT), np.uint8)
     nc = card.max() + 1 if n else 0
     nn_ = note.max() + 1 if n else 0
     nd = deck.max() + 1 if n else 0
@@ -214,7 +215,7 @@ def _compute(card, note, deck, preset, day, rating, state, dur, ed, es, w, F_NUM
     gids = np.zeros(3, np.int64)
     keys = np.zeros(6, np.int64)
 
-    for t in range(n):
+    for t in range(e0):
         c = card[t]
         nt = note[t]
         gids[0] = 0
@@ -228,118 +229,10 @@ def _compute(card, note, deck, preset, day, rating, state, dur, ed, es, w, F_NUM
             e_d = 0.0
             e_s = 0.0
         long_ = (not new) and ed[t] > 0
-        x = X[t]
-        j = 0
-        # ---------------- pre-answer basics
-        x[j] = 1.0 if new else 0.0; j += 1
-        x[j] = np.log1p(e_d); j += 1
-        x[j] = np.log1p(e_s); j += 1
-        ph = 2.0 * np.pi * ((e_s % 86400.0) / 86400.0)
-        x[j] = np.sin(ph); j += 1
-        x[j] = np.cos(ph); j += 1
-        x[j] = np.log1p(float(dy)); j += 1
-        x[j] = np.log1p(float(t)); j += 1
-        # ---------------- card
-        x[j] = np.log1p(float(c_n[c])); j += 1
-        x[j] = np.log1p(float(c_nlong[c])); j += 1
-        x[j] = np.log1p(float(c_lapse[c])); j += 1
-        for q in range(4):
-            x[j] = np.log1p(float(c_r[c, q])); j += 1
-        x[j] = np.log1p(float(c_streak_s[c])); j += 1
-        x[j] = np.log1p(float(c_streak_f[c])); j += 1
-        x[j] = 0.0 if new else np.log1p(float(dy - c_first_day[c])); j += 1
-        same_day = (not new) and c_last_day[c] == dy
-        x[j] = np.log1p(float(c_lastday_n[c])) if same_day else 0.0; j += 1
-        x[j] = np.log1p(float(c_lastday_n[c])); j += 1
-        x[j] = np.log1p(c_max_succ[c]); j += 1
-        x[j] = np.log((e_d + 0.5) / (c_prev_ed[c] + 0.5)) if not new else 0.0; j += 1
-        x[j] = np.log((e_d + 0.5) / (c_max_succ[c] + 0.5)) if not new else 0.0; j += 1
-        x[j] = c_ema_y[c]; j += 1
-        x[j] = c_sum_logdur[c] / c_n[c] if not new else 0.0; j += 1
-        x[j] = np.log1p(float(t - c_last_t[c])) if not new else 0.0; j += 1
-        x[j] = np.log1p(float(u_long - c_last_ulong[c])) if not new else 0.0; j += 1
-        x[j] = np.log1p(float(u_new - c_last_unew[c])) if not new else 0.0; j += 1
-        x[j] = np.log1p(c_cum_days[c]); j += 1
-        # ---------------- FSRS-6 (default parameters)
+        # quantities that the state update needs whether or not features are written
         R = 1.0
         if not new:
-            S = c_S[c]
-            R = _fsrs_r(e_d, S, w)
-            Rs = _fsrs_r(e_s / 86400.0, S, w)
-            Rc = min(max(R, 1e-4), 1 - 1e-4)
-            Rsc = min(max(Rs, 1e-4), 1 - 1e-4)
-            x[j] = np.log(S); j += 1
-            x[j] = c_D[c]; j += 1
-            x[j] = R; j += 1
-            x[j] = np.log(Rc / (1 - Rc)); j += 1
-            x[j] = Rs; j += 1
-            x[j] = np.log(Rsc / (1 - Rsc)); j += 1
-            x[j] = np.log((e_d + 0.1) / S); j += 1
-        else:
-            j += 7
-        # ---------------- last K reviews of this card
-        for k in range(K):
-            x[j] = c_h_num[c, k, 0]; j += 1
-            x[j] = c_h_num[c, k, 1]; j += 1
-            x[j] = c_h_num[c, k, 2]; j += 1
-        # ---------------- note (sibling cards)
-        x[j] = np.log1p(float(n_cards[nt])); j += 1
-        x[j] = np.log1p(float(n_nlong[nt])); j += 1
-        um = (g_num[0, I512] + PRIOR) / (g_den[0, I512] + 1.0)
-        x[j] = (n_sum_y[nt] + um * 3.0) / (n_nlong[nt] + 3.0); j += 1
-        # most recent review of a *different* card of the same note
-        if n_last_card[nt] >= 0 and n_last_card[nt] != c:
-            sib_t, sib_day, sib_r = n_last_t[nt], n_last_day[nt], n_last_r[nt]
-        else:
-            sib_t, sib_day, sib_r = n_prev_t[nt], n_prev_day[nt], n_prev_r[nt]
-        if sib_t >= 0:
-            x[j] = np.log1p(float(t - sib_t)); j += 1
-            x[j] = np.log1p(float(dy - sib_day)); j += 1
-        else:
-            j += 2
-        x[j] = np.log1p(float(n_today[nt])) if n_today_day[nt] == dy else 0.0; j += 1
-        x[j] = 1.0 if sib_t >= 0 else 0.0; j += 1
-        # ---------------- user / deck / preset running statistics
-        for gi in range(3):
-            g = gids[gi]
-            x[j] = np.log1p(float(g_n_all[g])); j += 1
-            x[j] = np.log1p(float(g_n_long[g])); j += 1
-            x[j] = (g_sum_y[g] + PRIOR * 5.0) / (g_n_long[g] + 5.0); j += 1
-            for i in range(NH):
-                x[j] = (g_num[g, i] + PRIOR) / (g_den[g, i] + 1.0); j += 1
-            for i in range(NH):
-                x[j] = g_res[g, i] / (g_den[g, i] + 1.0); j += 1
-            for i in range(2):
-                x[j] = (g_sh_num[g, i] + PRIOR) / (g_sh_den[g, i] + 1.0); j += 1
-            for i in range(2):
-                x[j] = (g_du_num[g, i] + 9.0) / (g_du_den[g, i] + 1.0); j += 1
-            base = (g_num[g, I128] + PRIOR) / (g_den[g, I128] + 1.0)
-            if g_day[g] == dy:
-                x[j] = np.log1p(g_td[g, 0]); j += 1
-                x[j] = np.log1p(g_td[g, 1]); j += 1
-                x[j] = (g_td[g, 2] + base * 4.0) / (g_td[g, 1] + 4.0); j += 1
-                x[j] = np.log1p(g_td[g, 3]); j += 1
-                x[j] = np.log1p(g_td[g, 4] / 1000.0); j += 1
-                x[j] = (g_td[g, 6] + PRIOR * 4.0) / (g_td[g, 5] + 4.0); j += 1
-                x[j] = np.log1p(float(dy - g_prev_day[g])) if g_prev_day[g] >= 0 else 0.0; j += 1
-                x[j] = g_yd_acc[g] if g_yd_acc[g] >= 0 else base; j += 1
-                x[j] = np.log1p(g_yd_n[g]); j += 1
-            else:
-                # first review of the day in this group: "today" is empty and the
-                # stored day is the previous active day
-                x[j + 2] = base
-                x[j + 5] = PRIOR
-                x[j + 6] = np.log1p(float(dy - g_day[g])) if g_day[g] >= 0 else 0.0
-                if g_td[g, 1] > 0:
-                    x[j + 7] = (g_td[g, 2] + base * 4.0) / (g_td[g, 1] + 4.0)
-                else:
-                    x[j + 7] = base
-                x[j + 8] = np.log1p(g_td[g, 1])
-                j += 9
-            x[j] = np.log1p(float(g_n_days[g])); j += 1
-            x[j] = np.log1p(float(t - g_last_t[g])) if g_n_all[g] > 0 else 0.0; j += 1
-        # ---------------- conditional running retention (user level)
-        if not new:
+            R = _fsrs_r(e_d, c_S[c], w)
             b = int(2.0 * np.log2(max(e_d, 1.0)))
             keys[0] = offs[0] + min(max(b, 0), N_ED_BUCKETS - 1)
             keys[1] = offs[1] + min(int(1.6 * np.log2(1.0 + c_nlong[c])), 7)
@@ -347,25 +240,136 @@ def _compute(card, note, deck, preset, day, rating, state, dur, ed, es, w, F_NUM
             keys[3] = offs[3] + min(int(np.log2(1.0 + c_lapse[c]) * 1.5), 4)
             keys[4] = offs[4] + c_last_long_r[c]
             keys[5] = offs[5] + min(int(R * 10.0), 9)
-            for q in range(6):
-                kk = keys[q]
-                x[j] = (t_num[kk] + um * 5.0) / (t_den[kk] + 5.0); j += 1
-                x[j] = np.log1p(t_cnt[kk]); j += 1
-        else:
-            j += 12
-        x[j] = np.log1p(float(g_n_cards[0])); j += 1
-        x[j] = g_n_cards[0] / (t + 1.0); j += 1
-        x[j] = np.log1p(float(g_n_cards[gids[1]])); j += 1
-        x[j] = np.log1p(float(deck[t])); j += 1
-        # ---------------- categorical
-        cc = C[t]
-        cc[0] = min(max(int(state[t]), 0), 4) + 1
-        cc[1] = c_first_rating[c]
-        cc[2] = c_lastday_first[c]
-        cc[3] = sib_r if sib_t >= 0 else 0
-        for k in range(K):
-            cc[4 + 2 * k] = c_h_cat[c, k, 0]
-            cc[5 + 2 * k] = c_h_cat[c, k, 1]
+        if t >= s0:
+            x = X[t - s0]
+            j = 0
+            # ---------------- pre-answer basics
+            x[j] = 1.0 if new else 0.0; j += 1
+            x[j] = np.log1p(e_d); j += 1
+            x[j] = np.log1p(e_s); j += 1
+            ph = 2.0 * np.pi * ((e_s % 86400.0) / 86400.0)
+            x[j] = np.sin(ph); j += 1
+            x[j] = np.cos(ph); j += 1
+            x[j] = np.log1p(float(dy)); j += 1
+            x[j] = np.log1p(float(t)); j += 1
+            # ---------------- card
+            x[j] = np.log1p(float(c_n[c])); j += 1
+            x[j] = np.log1p(float(c_nlong[c])); j += 1
+            x[j] = np.log1p(float(c_lapse[c])); j += 1
+            for q in range(4):
+                x[j] = np.log1p(float(c_r[c, q])); j += 1
+            x[j] = np.log1p(float(c_streak_s[c])); j += 1
+            x[j] = np.log1p(float(c_streak_f[c])); j += 1
+            x[j] = 0.0 if new else np.log1p(float(dy - c_first_day[c])); j += 1
+            same_day = (not new) and c_last_day[c] == dy
+            x[j] = np.log1p(float(c_lastday_n[c])) if same_day else 0.0; j += 1
+            x[j] = np.log1p(float(c_lastday_n[c])); j += 1
+            x[j] = np.log1p(c_max_succ[c]); j += 1
+            x[j] = np.log((e_d + 0.5) / (c_prev_ed[c] + 0.5)) if not new else 0.0; j += 1
+            x[j] = np.log((e_d + 0.5) / (c_max_succ[c] + 0.5)) if not new else 0.0; j += 1
+            x[j] = c_ema_y[c]; j += 1
+            x[j] = c_sum_logdur[c] / c_n[c] if not new else 0.0; j += 1
+            x[j] = np.log1p(float(t - c_last_t[c])) if not new else 0.0; j += 1
+            x[j] = np.log1p(float(u_long - c_last_ulong[c])) if not new else 0.0; j += 1
+            x[j] = np.log1p(float(u_new - c_last_unew[c])) if not new else 0.0; j += 1
+            x[j] = np.log1p(c_cum_days[c]); j += 1
+            # ---------------- FSRS-6 (default parameters)
+            if not new:
+                S = c_S[c]
+                Rs = _fsrs_r(e_s / 86400.0, S, w)
+                Rc = min(max(R, 1e-4), 1 - 1e-4)
+                Rsc = min(max(Rs, 1e-4), 1 - 1e-4)
+                x[j] = np.log(S); j += 1
+                x[j] = c_D[c]; j += 1
+                x[j] = R; j += 1
+                x[j] = np.log(Rc / (1 - Rc)); j += 1
+                x[j] = Rs; j += 1
+                x[j] = np.log(Rsc / (1 - Rsc)); j += 1
+                x[j] = np.log((e_d + 0.1) / S); j += 1
+            else:
+                j += 7
+            # ---------------- last K reviews of this card
+            for k in range(K):
+                x[j] = c_h_num[c, k, 0]; j += 1
+                x[j] = c_h_num[c, k, 1]; j += 1
+                x[j] = c_h_num[c, k, 2]; j += 1
+            # ---------------- note (sibling cards)
+            x[j] = np.log1p(float(n_cards[nt])); j += 1
+            x[j] = np.log1p(float(n_nlong[nt])); j += 1
+            um = (g_num[0, I512] + PRIOR) / (g_den[0, I512] + 1.0)
+            x[j] = (n_sum_y[nt] + um * 3.0) / (n_nlong[nt] + 3.0); j += 1
+            # most recent review of a *different* card of the same note
+            if n_last_card[nt] >= 0 and n_last_card[nt] != c:
+                sib_t, sib_day, sib_r = n_last_t[nt], n_last_day[nt], n_last_r[nt]
+            else:
+                sib_t, sib_day, sib_r = n_prev_t[nt], n_prev_day[nt], n_prev_r[nt]
+            if sib_t >= 0:
+                x[j] = np.log1p(float(t - sib_t)); j += 1
+                x[j] = np.log1p(float(dy - sib_day)); j += 1
+            else:
+                j += 2
+            x[j] = np.log1p(float(n_today[nt])) if n_today_day[nt] == dy else 0.0; j += 1
+            x[j] = 1.0 if sib_t >= 0 else 0.0; j += 1
+            # ---------------- user / deck / preset running statistics
+            for gi in range(3):
+                g = gids[gi]
+                x[j] = np.log1p(float(g_n_all[g])); j += 1
+                x[j] = np.log1p(float(g_n_long[g])); j += 1
+                x[j] = (g_sum_y[g] + PRIOR * 5.0) / (g_n_long[g] + 5.0); j += 1
+                for i in range(NH):
+                    x[j] = (g_num[g, i] + PRIOR) / (g_den[g, i] + 1.0); j += 1
+                for i in range(NH):
+                    x[j] = g_res[g, i] / (g_den[g, i] + 1.0); j += 1
+                for i in range(2):
+                    x[j] = (g_sh_num[g, i] + PRIOR) / (g_sh_den[g, i] + 1.0); j += 1
+                for i in range(2):
+                    x[j] = (g_du_num[g, i] + 9.0) / (g_du_den[g, i] + 1.0); j += 1
+                base = (g_num[g, I128] + PRIOR) / (g_den[g, I128] + 1.0)
+                if g_day[g] == dy:
+                    x[j] = np.log1p(g_td[g, 0]); j += 1
+                    x[j] = np.log1p(g_td[g, 1]); j += 1
+                    x[j] = (g_td[g, 2] + base * 4.0) / (g_td[g, 1] + 4.0); j += 1
+                    x[j] = np.log1p(g_td[g, 3]); j += 1
+                    x[j] = np.log1p(g_td[g, 4] / 1000.0); j += 1
+                    x[j] = (g_td[g, 6] + PRIOR * 4.0) / (g_td[g, 5] + 4.0); j += 1
+                    x[j] = np.log1p(float(dy - g_prev_day[g])) if g_prev_day[g] >= 0 else 0.0; j += 1
+                    x[j] = g_yd_acc[g] if g_yd_acc[g] >= 0 else base; j += 1
+                    x[j] = np.log1p(g_yd_n[g]); j += 1
+                else:
+                    # first review of the day in this group: "today" is empty and the
+                    # stored day is the previous active day
+                    x[j + 2] = base
+                    x[j + 5] = PRIOR
+                    x[j + 6] = np.log1p(float(dy - g_day[g])) if g_day[g] >= 0 else 0.0
+                    if g_td[g, 1] > 0:
+                        x[j + 7] = (g_td[g, 2] + base * 4.0) / (g_td[g, 1] + 4.0)
+                    else:
+                        x[j + 7] = base
+                    x[j + 8] = np.log1p(g_td[g, 1])
+                    j += 9
+                x[j] = np.log1p(float(g_n_days[g])); j += 1
+                x[j] = np.log1p(float(t - g_last_t[g])) if g_n_all[g] > 0 else 0.0; j += 1
+            # ---------------- conditional running retention (user level)
+            if not new:
+                for q in range(6):
+                    kk = keys[q]
+                    x[j] = (t_num[kk] + um * 5.0) / (t_den[kk] + 5.0); j += 1
+                    x[j] = np.log1p(t_cnt[kk]); j += 1
+            else:
+                j += 12
+            x[j] = np.log1p(float(g_n_cards[0])); j += 1
+            x[j] = g_n_cards[0] / (t + 1.0); j += 1
+            x[j] = np.log1p(float(g_n_cards[gids[1]])); j += 1
+            x[j] = np.log1p(float(deck[t])); j += 1
+            # ---------------- categorical
+            cc = C[t - s0]
+            cc[0] = min(max(int(state[t]), 0), 4) + 1
+            cc[1] = c_first_rating[c]
+            cc[2] = c_lastday_first[c]
+            cc[3] = sib_r if sib_t >= 0 else 0
+            for k in range(K):
+                cc[4 + 2 * k] = c_h_cat[c, k, 0]
+                cc[5 + 2 * k] = c_h_cat[c, k, 1]
 
         # =========================================================== update
         r = int(rating[t])
@@ -517,9 +521,11 @@ def _compute(card, note, deck, preset, day, rating, state, dur, ed, es, w, F_NUM
     return X, C
 
 
-def compute_features(raw):
+def compute_features(raw, start=0, end=None):
+    """Features of reviews [start, end) (default: all); the pass always begins at review 0."""
+    n = len(raw["card"])
     return _compute(
         raw["card"], raw["note"], raw["deck"], raw["preset"], raw["day"],
         raw["rating"], raw["state"], raw["dur"], raw["ed"], raw["es"],
-        FSRS6_W, F_NUM, F_CAT,
+        FSRS6_W, F_NUM, F_CAT, start, n if end is None else end,
     )  # fmt: skip

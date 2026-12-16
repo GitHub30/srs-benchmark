@@ -12,6 +12,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from numba import njit
 
 from .common import load_align
 from .features import F_CAT, F_NUM, compute_features, load_user
@@ -35,6 +36,18 @@ def cached_raw(data_dir, uid, cache_dir=None):
     return raw
 
 
+@njit(cache=True)
+def _new_mask(card, valid):
+    """True until (and including) the first valid answer of each card."""
+    seen = np.zeros(card.max() + 1, np.bool_)
+    out = np.empty(len(card), np.bool_)
+    for t in range(len(card)):
+        out[t] = not seen[card[t]]
+        if valid[t]:
+            seen[card[t]] = True
+    return out
+
+
 def thin(raw, rng, lo=0.5):
     """Training augmentation: keep a random subset of the user's cards (all reviews of a
     kept card stay), i.e. pretend the user studied only part of the collection."""
@@ -52,10 +65,9 @@ def build_user(data_dir, uid, align_dir=None, cache_dir=None, window=None, burn=
     n = len(raw["card"])
     if n == 0:
         return None
-    X, C = compute_features(raw)
     rating = raw["rating"].astype(np.int64)
     valid = (rating >= 1) & (rating <= 4)
-    new = X[:, 0] > 0
+    new = _new_mask(raw["card"], valid)
     kind = np.where(valid & ~new, np.where(raw["ed"] > 0, KIND_LONG, KIND_SHORT), KIND_NONE).astype(np.uint8)
     ldur = np.log(10.0 + raw["dur"].astype(np.float32))
     n_long = int((kind == KIND_LONG).sum())
@@ -69,12 +81,13 @@ def build_user(data_dir, uid, align_dir=None, cache_dir=None, window=None, burn=
         s = int(rng.integers(0, n - window + 1))
         e = s + window
         nb = burn if s > 0 else 0
-    # build only the selected window (fresh arrays, so workers ship just this slice)
+    # features are written for the selected window only (the pass still starts at review 0)
+    X, C = compute_features(raw, s, e)
     m = e - s
     num = np.empty((m, F_NUM_IN), np.float16)
-    num[:, :F_NUM] = np.clip(X[s:e], -60000, 60000)
+    num[:, :F_NUM] = np.clip(X, -60000, 60000)
     cat = np.empty((m, F_CAT_IN), np.uint8)
-    cat[:, :F_CAT] = C[s:e]
+    cat[:, :F_CAT] = C
     if s == 0:
         num[0, F_NUM] = 0
         num[1:, F_NUM] = ldur[: e - 1]
@@ -207,7 +220,7 @@ def lane_batches(user_stream, B, L, workers):
     lanes = max(B // w, 1)
     loader = torch.utils.data.DataLoader(
         LaneStream(user_stream, lanes, L), batch_size=None, num_workers=workers,
-        prefetch_factor=3 if workers else None, persistent_workers=bool(workers),
+        prefetch_factor=12 if workers else None, persistent_workers=bool(workers),
     )  # fmt: skip
     it = iter(loader)
     while True:
