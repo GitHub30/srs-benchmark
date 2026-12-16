@@ -106,7 +106,7 @@ def main():
     ap.add_argument("--mem", type=int, default=0, help="width of a card-memory record (0 = off)")
     ap.add_argument("--d-read", type=int, default=256, help="width of the card-memory reader")
     ap.add_argument("--k-other", type=int, default=4, help="memory pointers besides the own card: 2 siblings (+ 2 neighbours)")
-    ap.add_argument("--k-card", type=int, default=32, help="earlier reviews of the card that the memory reads (at most 32)")
+    ap.add_argument("--k-card", type=int, default=32, help="earlier reviews of the card that the memory reads (at most 64)")
     ap.add_argument("--rd-layers", type=int, default=1, help="layers of the card-memory reader")
     ap.add_argument("--w-aux", type=float, default=0.5, help="weight of the first-stage loss (with --fb / --mem)")
     ap.add_argument("--w-ahead", type=float, default=0.0, help="weight of the next-review-of-the-card task (0 = off)")
