@@ -22,7 +22,7 @@ TARGETS = ("rating", "ldur", "kind")
 
 
 def run(model, batch, state):
-    return model(batch["num"], batch["cat"].long(), state, batch["rating"].long(), batch["ldur"], batch["kind"])
+    return model(batch["num"], batch["cat"].long(), state, batch["rating"].long(), batch["ldur"], batch["kind"], batch["ids"])
 
 
 def parse_users(s):
@@ -96,6 +96,9 @@ def main():
     ap.add_argument("--ema", type=float, default=0.0, help="decay of the weight average used for evaluation (0 = off)")
     ap.add_argument("--exclude", default=None, help="users never used for training or validation")
     ap.add_argument("--aug", type=float, default=0.0, help="probability of thinning a training user's cards")
+    ap.add_argument("--att", type=int, default=0, help="size of the attention memory in reviews (0 = off)")
+    ap.add_argument("--heads", type=int, default=4)
+    ap.add_argument("--d-att", type=int, default=256)
     ap.add_argument("--fb", type=int, default=0, help="width of the error-feedback stage (0 = off)")
     ap.add_argument("--w-aux", type=float, default=0.5, help="weight of the first-stage loss when --fb is on")
     a = ap.parse_args()
@@ -121,7 +124,7 @@ def main():
     (out / "args.json").write_text(json.dumps({**vars(a), "val_users": val_users}))
     print(f"train users {len(users)}  val users {len(val_users)}  device {dev}", flush=True)
 
-    mk = dict(d=a.d, layers=a.layers, d_in=a.d_in, dropout=a.dropout, rnn=a.rnn, fb=a.fb)
+    mk = dict(d=a.d, layers=a.layers, d_in=a.d_in, dropout=a.dropout, rnn=a.rnn, fb=a.fb, att=a.att, heads=a.heads, d_att=a.d_att)
     model = Net(**mk).to(dev)
     print("parameters", sum(p.numel() for p in model.parameters()), flush=True)
     start = 0
@@ -228,7 +231,8 @@ def main():
             agg[:] = 0
         if (step + 1) % a.val_every == 0 or step + 1 == a.steps:
             net = ema if ema is not None else model
-            vl = lambda m: predict(m, make_loader(val_stream, min(a.workers, 4)), 32, 4096, dev, amp)  # noqa: E731
+            vB, vL = (64, a.L) if a.att else (32, 4096)  # the attention memory is evaluated as trained
+            vl = lambda m: predict(m, make_loader(val_stream, min(a.workers, 4)), vB, vL, dev, amp)  # noqa: E731
             rows = [user_metrics(u, y_, p_, b_) for u, (y_, p_, b_) in vl(net).items() if len(y_)]
             sm = summarize(rows)
             rec = {"step": step + 1, **sm, "minutes": (time.time() - t0) / 60}

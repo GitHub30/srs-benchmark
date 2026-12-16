@@ -103,7 +103,11 @@ def build_user(data_dir, uid, align_dir=None, cache_dir=None, window=None, burn=
         cat[:, F_CAT] = np.where(valid[s - 1 : e - 1], rating[s - 1 : e - 1], 0)
     kind = kind[s:e].copy()
     kind[:nb] = KIND_NONE  # state is cold at a mid-history start: do not score it
+    ids = np.stack(
+        [raw["card"][s:e], raw["note"][s:e], raw["deck"][s:e], raw["preset"][s:e], raw["day"][s:e], np.arange(s, e)], 1
+    ).astype(np.int32)  # identities and time stamps, used only by the attention memory
     out.update(
+        ids=torch.from_numpy(ids),
         num=torch.from_numpy(num),
         cat=torch.from_numpy(cat),
         rating=torch.from_numpy(np.clip(rating[s:e], 1, 4).astype(np.uint8)),
@@ -176,6 +180,7 @@ class LaneBatcher:
         rating = torch.ones(B, L, dtype=torch.uint8)
         ldur = torch.zeros(B, L, dtype=torch.float16)
         kind = torch.zeros(B, L, dtype=torch.uint8)
+        ids = torch.zeros(B, L, 6, dtype=torch.int32)
         uw = torch.zeros(B, dtype=torch.float32)
         reset = torch.zeros(B, dtype=torch.bool)
         meta = []
@@ -194,6 +199,7 @@ class LaneBatcher:
             rating[b, :m] = u["rating"][p : p + m]
             ldur[b, :m] = u["ldur"][p : p + m]
             kind[b, :m] = u["kind"][p : p + m]
+            ids[b, :m] = u["ids"][p : p + m]
             uw[b] = u["n_long"]
             meta.append((b, u, p, m))
             self.pos[b] = p + m
@@ -201,7 +207,7 @@ class LaneBatcher:
                 self.lane[b] = None
         if not meta:
             raise StopIteration
-        return dict(num=num, cat=cat, rating=rating, ldur=ldur, kind=kind, n_long=uw, reset=reset, meta=meta)
+        return dict(num=num, cat=cat, rating=rating, ldur=ldur, kind=kind, ids=ids, n_long=uw, reset=reset, meta=meta)
 
 
 class LaneStream(torch.utils.data.IterableDataset):

@@ -9,6 +9,41 @@ from .features import CAT_CARD
 
 CAT_CARD_IN = CAT_CARD + [5]  # + previous review's rating (0 = none)
 FB_DIM = 11
+# --- attention memory: what a past review looked like and how it went
+CODE_BITS = 16
+N_CODE = 6 * CODE_BITS  # card, note, deck, preset, card//16, card//256
+PERIODS_DAY = (3.0, 7.0, 30.0, 100.0, 365.0, 3650.0)
+PERIODS_T = (16.0, 128.0, 1024.0, 8192.0, 65536.0)
+N_TIME = 2 * (len(PERIODS_DAY) + len(PERIODS_T))
+N_ANS = 8  # rating one-hot, log-duration, kind one-hot
+
+
+def id_codes(ids):
+    """Pseudo-random +-1 codes of the card / note / deck / preset of each review (and of two
+    coarser blocks of neighbouring card ids), so that attention can match "same card",
+    "same note", ... exactly.  ids [B,L,>=4] int -> [B,L,N_CODE]."""
+    x = ids[..., :4].long()
+    card = x[..., 0]
+    parts = torch.stack([x[..., 0], x[..., 1], x[..., 2], x[..., 3], card // 16, card // 256], -1)
+    salt = torch.arange(1, 7, device=ids.device) * 0x9E3779B1
+    h = (parts + 1) * 0x1E3779B97F4A7C15 + salt
+    h = h ^ (h >> 31)
+    h = h * 0x3F58476D1CE4E5B9
+    h = h ^ (h >> 29)
+    bits = (h.unsqueeze(-1) >> torch.arange(CODE_BITS, device=ids.device)) & 1
+    return (bits.float() * 2 - 1).flatten(-2) * 0.25
+
+
+def time_codes(ids):
+    """Sinusoids of the day number and of the review index: ids [B,L,6] -> [B,L,N_TIME]."""
+    day, t = ids[..., 4].float().unsqueeze(-1), ids[..., 5].float().unsqueeze(-1)
+    a = day * (6.283185307179586 / torch.tensor(PERIODS_DAY, device=ids.device))
+    b = t * (6.283185307179586 / torch.tensor(PERIODS_T, device=ids.device))
+    return torch.cat([a.sin(), a.cos(), b.sin(), b.cos()], -1)
+
+
+def answer_feats(rating, ldur, kind):
+    return torch.cat([F.one_hot(rating - 1, 4).float(), (ldur.float() - 9.0).unsqueeze(-1), F.one_hot(kind.long(), 3).float()], -1)
 
 
 def feedback(o, rating, ldur, kind):
@@ -29,10 +64,10 @@ def feedback(o, rating, ldur, kind):
 
 
 class Net(nn.Module):
-    def __init__(self, d=512, layers=2, d_in=384, dropout=0.0, emb=6, rnn="gru", fb=0):
+    def __init__(self, d=512, layers=2, d_in=384, dropout=0.0, emb=6, rnn="gru", fb=0, att=0, heads=4, d_att=256):
         super().__init__()
-        self.cfg = dict(d=d, layers=layers, d_in=d_in, dropout=dropout, emb=emb, rnn=rnn, fb=fb)
-        self.fb = fb
+        self.cfg = dict(d=d, layers=layers, d_in=d_in, dropout=dropout, emb=emb, rnn=rnn, fb=fb, att=att, heads=heads, d_att=d_att)
+        self.fb, self.att, self.heads = fb, att, heads
         self.register_buffer("mu", torch.zeros(F_NUM_IN))
         self.register_buffer("sd", torch.ones(F_NUM_IN))
         self.embs = nn.ModuleList(nn.Embedding(c, emb) for c in CAT_CARD_IN)
@@ -40,10 +75,20 @@ class Net(nn.Module):
         self.inp = nn.Sequential(nn.Linear(f, d_in), nn.GELU(), nn.Linear(d_in, d_in), nn.GELU())
         self.drop = nn.Dropout(dropout)
         cls = nn.GRU if rnn == "gru" else nn.LSTM
-        self.rnn = cls(d_in, d, num_layers=layers, batch_first=True, dropout=dropout)
+        if att:
+            # recurrent layer -> attention over the last `att` answered reviews -> recurrent layer
+            dc = d + d_in + N_CODE + N_TIME
+            self.g1 = nn.GRU(d_in, d, batch_first=True)
+            self.q = nn.Linear(dc, d_att)
+            self.k = nn.Linear(dc + N_ANS, d_att)
+            self.v = nn.Linear(dc + N_ANS, d_att)
+            self.o = nn.Sequential(nn.Linear(d_att, d_att), nn.GELU())
+            self.g2 = nn.GRU(d + d_att, d, batch_first=True)
+        else:
+            self.rnn = cls(d_in, d, num_layers=layers, batch_first=True, dropout=dropout)
         self.head = nn.Sequential(
-            nn.Linear(d + d_in, d), nn.GELU(), nn.Dropout(dropout), nn.Linear(d, d // 2), nn.GELU(),
-            nn.Linear(d // 2, 6),
+            nn.Linear(d + d_in + (d_att if att else 0), d), nn.GELU(), nn.Dropout(dropout), nn.Linear(d, d // 2),
+            nn.GELU(), nn.Linear(d // 2, 6),
         )  # fmt: skip
         if fb:
             # second stage: a recurrent layer that also sees how wrong the first stage
@@ -58,16 +103,50 @@ class Net(nn.Module):
         self.mu.copy_(mu)
         self.sd.copy_(sd.clamp(min=1e-3))
 
-    def forward(self, num, cat, state=None, rating=None, ldur=None, kind=None):
+    def _attend(self, h, z, st, rating, ldur, kind, ids):
+        """Every review looks up earlier answered reviews of the same user: the ones before
+        it in this chunk plus a memory of the last ``att`` reviews carried between chunks."""
+        B, L, M, H = h.shape[0], h.shape[1], self.att, self.heads
+        ctx = torch.cat([h, z, id_codes(ids).to(h.dtype), time_codes(ids).to(h.dtype)], -1)
+        rec = torch.cat([ctx, answer_feats(rating, ldur, kind).to(h.dtype)], -1)
+        q, k, v = self.q(ctx), self.k(rec), self.v(rec)
+        D = q.shape[-1]
+        if "mk" in st:
+            mk, mv, mm = st["mk"].to(k.dtype), st["mv"].to(k.dtype), st["mm"]
+        else:
+            mk, mv, mm = k.new_zeros(M, B, D), k.new_zeros(M, B, D), k.new_zeros(B, M)
+        null = k.new_zeros(B, 1, D)  # always available, so that no row of the mask is empty
+        K = torch.cat([null, mk.transpose(0, 1), k], 1)
+        V = torch.cat([null, mv.transpose(0, 1), v], 1)
+        tri = torch.ones(L, L, dtype=torch.bool, device=h.device).tril(-1)  # strictly earlier reviews
+        ok = torch.cat([tri.new_ones(B, L, 1), (mm > 0.5).unsqueeze(1).expand(B, L, M), tri.unsqueeze(0).expand(B, L, L)], 2)
+        split = lambda a: a.view(B, a.shape[1], H, D // H).transpose(1, 2)  # noqa: E731
+        a = F.scaled_dot_product_attention(split(q), split(K), split(V), attn_mask=ok.unsqueeze(1))
+        a = self.o(a.transpose(1, 2).reshape(B, L, D))
+        mem = {
+            "mk": torch.cat([mk, k.detach().transpose(0, 1)], 0)[-M:],
+            "mv": torch.cat([mv, v.detach().transpose(0, 1)], 0)[-M:],
+            "mm": torch.cat([mm, mm.new_ones(B, L)], 1)[:, -M:],
+        }
+        return a, mem
+
+    def forward(self, num, cat, state=None, rating=None, ldur=None, kind=None, ids=None):
         """num [B,L,F] float, cat [B,L,Fc] long -> (out [B,L,6], state, first-stage out or None).
 
         out[..., 0] recall logit, out[..., 1:5] rating logits, out[..., 5] log-duration.
-        With ``fb`` the answers (rating, ldur, kind) are needed too: the answer of review
-        t-1 is compared with the first-stage prediction for t-1 and fed in at review t.
+        With ``fb`` or ``att`` the answers (rating, ldur, kind) are needed too; they only
+        ever reach the predictions of *later* reviews (see sota/check_model_causal.py).
         """
         x = ((num.float() - self.mu) / self.sd).clamp(-8, 8)
         e = [emb(cat[..., i]) for i, emb in enumerate(self.embs)]
         z = self.drop(self.inp(torch.cat([x] + e, dim=-1)))
+        if self.att:
+            st = state or {}
+            h1, s1 = self.g1(z, st.get("g1"))
+            a, mem = self._attend(h1, z, st, rating, ldur, kind, ids)
+            h2, s2 = self.g2(torch.cat([h1, a], dim=-1), st.get("g2"))
+            out = self.head(torch.cat([self.drop(h2), z, a], dim=-1)).float()
+            return out, {"g1": s1, "g2": s2, **mem}, None
         if not self.fb:
             h, state = self.rnn(z, state)
             return self.head(torch.cat([self.drop(h), z], dim=-1)).float(), state, None
