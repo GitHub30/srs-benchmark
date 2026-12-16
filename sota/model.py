@@ -163,8 +163,8 @@ class Net(nn.Module):
         """Card memory.  ``rec`` [B,L,D] is the record of every review of this chunk; records of
         earlier chunks live in a per-lane ring buffer addressed by the review's position in the
         user's stream.  ``hist`` [B,L,K] points at the earlier reviews each review may read."""
-        KC = self.k_card  # own card (the most recent KC reviews), then siblings (and neighbours)
-        hist = torch.cat([hist[:, :, :KC], hist[:, :, K_CARD : K_CARD + self.k_other]], 2)
+        KC, KO = self.k_card, self.k_other  # own card (most recent first), then siblings / neighbours
+        hist = torch.cat([hist[:, :, :KC], hist[:, :, K_CARD : K_CARD + KO]], 2).long()
         B, L, K = hist.shape
         D, W = rec.shape[-1], self.mem_w
         idx, day = ids[..., 5].long(), ids[..., 4].long()
@@ -174,43 +174,50 @@ class Net(nn.Module):
             bank = rec.new_zeros(B, W + 1, D)
             bidx = idx.new_full((B, W + 1), -1)
             bday = idx.new_zeros(B, W + 1)
-        g = hist.long().view(B, L * K)
-        has = g >= 0
-        local = g - idx[:, :1]  # position inside this chunk, if not negative
-        inc = has & (local >= 0)
-        gc = g.clamp(min=0)
-        slot = gc % W
-        ex = lambda i: i.unsqueeze(-1).expand(-1, -1, D)  # noqa: E731
-        ok_bank = has & ~inc & (bidx.gather(1, slot) == gc)
-        lc = local.clamp(0, L - 1)
-        R = torch.where(inc.unsqueeze(-1), rec.gather(1, ex(lc)), bank.gather(1, ex(slot)).to(rec.dtype))
-        rday = torch.where(inc, day.gather(1, lc), bday.gather(1, slot))
-        di = (idx.unsqueeze(-1) - gc.view(B, L, K)).clamp(min=0)
+        has = hist >= 0
+        inc = has & (hist >= idx[:, :1].unsqueeze(-1))  # the record is in this chunk
+        gc = hist.clamp(min=0)
+        di = (idx.unsqueeze(-1) - gc).clamp(min=0)
+        in_bank = has & ~inc & (bidx.gather(1, (gc % W).view(B, L * K)).view(B, L, K) == gc)
         # a record more than W reviews back may or may not have been overwritten, depending on
         # where the chunks start: never use it, so that the result does not depend on chunking
-        ok = ((inc | ok_bank).view(B, L, K) & (di <= W)).unsqueeze(-1)
-        di = di.float()
-        dd = (day.unsqueeze(-1) - rday.view(B, L, K)).clamp(min=0).float()
-        tf = torch.stack([torch.log1p(dd) / 8.0, torch.log1p(di) / 12.0], -1).to(rec.dtype)
-        okf = ok.to(rec.dtype)
-        X = torch.cat([R.view(B, L, K, D) * okf, tf * okf, okf], -1)
+        ok = (inc | in_bank) & (di <= W)
+        # only the readable records are fetched (a small part of all pointers)
+        bi, li, ki = ok.nonzero(as_tuple=True)
+        g, own = gc[bi, li, ki], inc[bi, li, ki]
+        lc, slot = (g - idx[bi, 0]).clamp(0, L - 1), g % W
+        R = torch.where(own.unsqueeze(-1), rec[bi, lc], bank[bi, slot].to(rec.dtype))
+        dd = (day[bi, li] - torch.where(own, day[bi, lc], bday[bi, slot])).clamp(min=0).float()
+        tf = torch.stack([torch.log1p(dd) / 8.0, torch.log1p(di[bi, li, ki].float()) / 12.0], -1).to(rec.dtype)
+        x = torch.cat([R, tf, tf.new_ones(len(bi), 1)], -1)
         # the card's own history, oldest first, summarised by a small recurrent reader.  The
         # readable records of a card are always its most recent ones (a prefix of the pointer
         # list), so only those steps are run: reviews without any are skipped altogether.
-        n_ok = ok[:, :, :KC, 0].sum(-1).view(B * L)
-        sel = (n_ok > 0).nonzero().squeeze(-1)
         e_card = rec.new_zeros(B * L, self.rd.hidden_size)
+        n_ok = ok[:, :, :KC].sum(-1).view(B * L)
+        sel = (n_ok > 0).nonzero().squeeze(-1)
         if len(sel):
-            n_sel = n_ok[sel]
-            order = (n_sel.unsqueeze(-1) - 1 - torch.arange(KC, device=rec.device)).clamp(min=0)
-            xc = X.view(B * L, K, D + 3)[sel, :KC].gather(1, order.unsqueeze(-1).expand(-1, -1, D + 3))
-            packed = nn.utils.rnn.pack_padded_sequence(xc, n_sel.cpu(), batch_first=True, enforce_sorted=False)
-            e_card = e_card.index_copy(0, sel, self.rd(packed)[1][0].to(e_card.dtype))
+            n_sel, perm = n_ok[sel].sort(descending=True)  # the packed layout wants longest first
+            rank = torch.zeros_like(n_ok).index_copy(0, sel[perm], torch.arange(len(sel), device=rec.device))
+            sizes = (n_sel.unsqueeze(0) > torch.arange(int(n_sel[0]), device=rec.device).unsqueeze(1)).sum(1)
+            cm = ki < KC
+            seq = bi[cm] * L + li[cm]
+            step = n_ok[seq] - 1 - ki[cm]  # 0 = the oldest readable review of the card
+            at = (sizes.cumsum(0) - sizes)[step] + rank[seq]
+            data = x.new_zeros(len(at), D + 3).index_copy(0, at, x[cm])
+            h = self.rd(nn.utils.rnn.PackedSequence(data, sizes.cpu()))[1][0]
+            e_card = e_card.index_copy(0, sel[perm], h.to(e_card.dtype))
         e_card = e_card.view(B, L, -1)
-        e_sib = self.sib(X[:, :, KC:].reshape(B, L, (K - KC) * (D + 3)))
+        om = ki >= KC
+        others = x.new_zeros(B, L, KO, D + 3).index_put((bi[om], li[om], ki[om] - KC), x[om])
+        e_sib = self.sib(others.view(B, L, KO * (D + 3)))
         with torch.no_grad():
-            w = torch.where(idx >= 0, idx % W, torch.full_like(idx, W))
-            bank.scatter_(1, ex(w), rec.detach().to(bank.dtype))
+            # of a chunk longer than the ring only the last W records can stay: write just those,
+            # so that no slot is written twice in one call (the order would be undefined on a GPU)
+            keep = (idx >= 0) & (idx > idx.max(1, keepdim=True).values - W)
+            w = torch.where(keep, idx % W, torch.full_like(idx, W))
+            ex = w.unsqueeze(-1).expand(-1, -1, D)
+            bank.scatter_(1, ex, rec.detach().to(bank.dtype))
             bidx.scatter_(1, w, idx)
             bday.scatter_(1, w, day)
         return torch.cat([e_card, e_sib], -1), {"bank": bank, "bidx": bidx, "bday": bday}

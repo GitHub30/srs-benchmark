@@ -5,7 +5,9 @@
 
 writes result/<name>.jsonl (evaluation set "main") and result/<name>-short-secs.jsonl ("short"),
 then prints the unweighted mean over users of every metric, for all users and for the users
-without a near-duplicate elsewhere in the dataset (sota/splits/dup_users.json).
+without a near-duplicate elsewhere in the dataset (sota/splits/dup_users.json).  Next to the
+reference it prints the mean per-user difference with its 99% confidence half-width (normal
+approximation over users) and the share of users for whom this model is the better one.
 """
 
 import argparse
@@ -31,7 +33,9 @@ def table(mine, ref, users):
             b = np.array([ref[u]["metrics"][k] if ref[u]["metrics"][k] is not None else np.nan for u in users], float)
             ok = np.isfinite(a) & np.isfinite(b)
             better = a[ok] > b[ok] if k == "AUC" else a[ok] < b[ok]
-            row.update(ref=float(np.nanmean(b)), diff=float((a[ok] - b[ok]).mean()), better=float(better.mean()))
+            d = a[ok] - b[ok]
+            row.update(ref=float(np.nanmean(b)), diff=float(d.mean()), better=float(better.mean()),
+                       ci=float(2.576 * d.std(ddof=1) / np.sqrt(len(d))))
         out[k] = row
     return out
 
@@ -68,7 +72,7 @@ def main():
                 r = t[k]
                 line += f" | {k} {r['mean']:.5f}"
                 if ref is not None:
-                    line += f" (ref {r['ref']:.5f}, {r['diff']:+.5f}, better for {100 * r['better']:.0f}%)"
+                    line += f" (ref {r['ref']:.5f}, {r['diff']:+.5f}±{r['ci']:.5f}, better for {100 * r['better']:.0f}%)"
             print(line)
 
 
