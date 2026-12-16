@@ -12,6 +12,7 @@ set -e
 FOLD=$1; OUT=$2; CKPTS=$3; shift 3
 DATA=${DATA:-../anki-revlogs-10k}; CACHE=${CACHE:-../sota_data/raw}
 ALIGN=${ALIGN:-../sota_data/align}; ALIGN_SHORT=${ALIGN_SHORT:-../sota_data/align_short}
+PROCS=${PROCS:-8}
 SPLITS=$(dirname "$0")/splits
 if [ "$FOLD" = A ]; then TEST=1-5000; else TEST=5001-10000; fi
 VAL=$SPLITS/val_$FOLD.json
@@ -24,7 +25,7 @@ python -m sota.predict --data $DATA --cache $CACHE --ckpt $CKPTS --users $TEST -
 for S in main short; do
     A=$ALIGN; [ $S = short ] && A=$ALIGN_SHORT
     python -m sota.calibrate fit --data $DATA --cache $CACHE --logits $OUT/${FOLD}_val/logits --users $VAL \
-        --align $A --out $OUT/${FOLD}_cal_$S.txt
+        --align $A --out $OUT/${FOLD}_cal_$S.txt --processes $PROCS
 done
 python -m sota.calibrate apply --data $DATA --cache $CACHE --logits $OUT/${FOLD}_test/logits --users $TEST \
-    --eval main=$ALIGN:$OUT/${FOLD}_cal_main.txt short=$ALIGN_SHORT:$OUT/${FOLD}_cal_short.txt --out $OUT/${FOLD}_cal
+    --eval main=$ALIGN:$OUT/${FOLD}_cal_main.txt short=$ALIGN_SHORT:$OUT/${FOLD}_cal_short.txt --out $OUT/${FOLD}_cal --processes $PROCS

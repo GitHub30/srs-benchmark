@@ -11,6 +11,9 @@ boosting model fitted on held-out users of the training half only.
   # apply to the test users
   python -m sota.calibrate apply --logits ../sota_data/predA/logits --users 1-5000 \
       --eval main=../sota_data/align:../sota_data/calA_main.txt --out ../sota_data/predA_cal
+  # check on the validation users themselves that it helps (2-fold cross-validation over users)
+  python -m sota.calibrate cv --logits ../sota_data/predA_val/logits --users val_A.json \
+      --align ../sota_data/align --out -
 """
 
 import argparse
@@ -67,7 +70,7 @@ def _apply_user(uid):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["fit", "apply"])
+    ap.add_argument("mode", choices=["fit", "apply", "cv"])
     ap.add_argument("--data", default="../anki-revlogs-10k")
     ap.add_argument("--cache", default="../sota_data/raw")
     ap.add_argument("--logits", required=True)
@@ -81,29 +84,52 @@ def main():
     a = ap.parse_args()
     G["a"] = a
     users = parse_users(a.users)
-    if a.mode == "fit":
+    if a.mode in ("fit", "cv"):
         import lightgbm as lgb
 
         G["evals"] = {"fit": a.align}
         rng = np.random.default_rng(0)
-        Xs, ys, ls = [], [], []
+        data = {}
         with Pool(a.processes) as p:
             for uid, rows in p.imap_unordered(user_rows, users, chunksize=2):
-                if not rows:
-                    continue
-                F, y, lg, _ = rows["fit"]
+                if rows:
+                    data[uid] = rows["fit"]
+
+        def fit(us):
+            Xs, ys, ls = [], [], []
+            for u in us:
+                F, y, lg, _ = data[u]
                 if len(y) > a.cap:
                     i = rng.choice(len(y), a.cap, replace=False)
                     F, y, lg = F[i], y[i], lg[i]
                 Xs.append(F), ys.append(y), ls.append(lg)
-        X, y, l0 = np.concatenate(Xs), np.concatenate(ys), np.concatenate(ls)
-        m = lgb.LGBMRegressor(
-            objective="binary", n_estimators=a.trees, learning_rate=0.06, num_leaves=31, min_child_samples=500,
-            subsample=0.7, subsample_freq=1, colsample_bytree=0.7, reg_lambda=10.0, verbose=-1, n_jobs=a.processes,
-        )  # fmt: skip
-        m.fit(X, y, init_score=l0)
-        m.booster_.save_model(a.out)
-        print("fitted on", len(Xs), "users", len(y), "reviews ->", a.out)
+            m = lgb.LGBMRegressor(
+                objective="binary", n_estimators=a.trees, learning_rate=0.06, num_leaves=31, min_child_samples=500,
+                subsample=0.7, subsample_freq=1, colsample_bytree=0.7, reg_lambda=10.0, verbose=-1, n_jobs=a.processes,
+            )  # fmt: skip
+            m.fit(np.concatenate(Xs), np.concatenate(ys), init_score=np.concatenate(ls))
+            return m, sum(map(len, ys))
+
+        us = sorted(data)
+        if a.mode == "fit":
+            m, n = fit(us)
+            m.booster_.save_model(a.out)
+            print("fitted on", len(us), "users", n, "reviews ->", a.out)
+            return
+        rng.shuffle(us)
+        half = len(us) // 2
+        base, cal = [], []
+        for tr, te in ((us[:half], us[half:]), (us[half:], us[:half])):
+            m, _ = fit(tr)
+            for u in te:
+                F, y, lg, bins = data[u]
+                z = lg.astype(np.float64)
+                base.append(user_metrics(u, y, 1.0 / (1.0 + np.exp(-z)), bins))
+                cal.append(user_metrics(u, y, 1.0 / (1.0 + np.exp(-(z + m.predict(F, raw_score=True)))), bins))
+        print("network   ", summarize(base))
+        print("calibrated", summarize(cal))
+        d = np.array([c["metrics"]["LogLoss"] - b["metrics"]["LogLoss"] for b, c in zip(base, cal)])
+        print(f"users {len(d)}: log loss better for {100 * np.mean(d < 0):.0f}% of them, mean change {d.mean():+.5f}")
         return
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
