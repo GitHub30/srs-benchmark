@@ -70,6 +70,71 @@ What was measured along the way:
 - One training run sees each user about four times; RWKV-P was trained for about twelve
   passes. Whether longer training closes the gap was not tried.
 
+## Comparison with language models (600 reviews)
+
+A side experiment, not a benchmark entry: how well do general-purpose language models predict
+recall when they are simply shown a review? `sota/llm/` holds the material.
+
+`build_tasks.py` draws 30 reviews (distinct cards, main evaluation set) from each of 20 users
+without near-duplicates and writes for each review a few lines of text: the user's running
+retention (overall, recent, at similar intervals, in this deck, today so far), the card's full
+history as `gap→rating`, and the current gap. Two models then gave a probability for each:
+
+- a **language-model agent** that read the task files (150 items each) and wrote down its
+  probabilities by judgment, without running any program (`prompt.md`, `pred_*.json`);
+- **Gemini Decision 2** through the Decisions API, which answers a yes/no question with a
+  probability; every item was sent on its own (`decisions_api.py`, `gemini_decision_2*.json`).
+  Its answers are deterministic (60 items asked again differed by less than 1e-7).
+
+StreamGRU's predictions for the same 600 reviews come from the fold A model (network alone),
+for which these users are unseen. 85.5% of the 600 reviews were recalled.
+
+| Predictor | Log Loss↓ | AUC↑ | mean prediction |
+| --- | --- | --- | --- |
+| StreamGRU | **0.2896** | **0.8747** | 0.862 |
+| language-model agent | 0.3195 | 0.8326 | 0.834 |
+| Gemini Decision 2, question with advice | 0.3347 | 0.8249 | 0.814 |
+| Gemini Decision 2, bare question | 0.3404 | 0.8201 | 0.803 |
+| the user's retention at similar intervals | 0.3595 | 0.7593 | 0.870 |
+| the user's retention so far | 0.3675 | 0.7319 | 0.868 |
+| constant 0.855 (the sample's own base rate) | 0.4139 | 0.5000 | 0.855 |
+
+Differences in log loss with 95% bootstrap intervals over the 600 reviews:
+
+- agent - StreamGRU: +0.030 (+0.002 .. +0.056)
+- Gemini Decision 2 (with advice) - StreamGRU: +0.045 (+0.014 .. +0.073)
+- Gemini Decision 2 (with advice) - agent: +0.015 (+0.006 .. +0.024)
+
+What this shows, and what it does not:
+
+- Both language models beat the best of the statistics they were given as anchors (agent
+  -0.040, interval -0.064 .. -0.018; Gemini Decision 2 with advice -0.025, -0.049 .. -0.003;
+  with the bare question -0.019, -0.044 .. +0.003), so they do use the card history, and both
+  are reasonably calibrated (Gemini Decision 2 is a little
+  too low throughout: it says 0.86 where 0.89 are recalled, 0.92 where 0.97 are). The trained
+  model is ahead of both, mainly in ranking (AUC).
+- The two language models largely agree with each other: their logits correlate at 0.97, each
+  with StreamGRU at about 0.83. Most of that is the anchors, but the agreement survives
+  removing them (0.78 between the two language models, about 0.5 with StreamGRU).
+- Averaging StreamGRU's logit with a quarter of a language model's gives 0.2876 (agent) or
+  0.2885 (Gemini Decision 2) against 0.2896 - a difference well inside the noise of 600 reviews.
+- The comparison is not like for like. The language models saw a hand-written summary of a few
+  lines per review, StreamGRU the whole log; the agent saw 150 items of several users at once,
+  Gemini Decision 2 one item at a time; the advice in the prompt was written by the author of
+  the summaries; and 600 reviews of 20 users give wide intervals. RWKV-P is missing because the
+  benchmark stores no per-review predictions for it.
+- Cost of the 600 predictions: about 100,000 tokens per agent (four agents, a minute each);
+  about 290,000 input tokens for Gemini Decision 2 (480 per item), which at the free tier's
+  limit of 50,000 tokens per minute needs six minutes. The advice in the question helps a
+  little (0.3347 against 0.3404; difference 0.006, interval 0.003 .. 0.009).
+
+```bash
+python -m sota.llm.build_tasks --out ../sota_data/llm
+GEMINI_API_KEY=... python -m sota.llm.decisions_api --dir ../sota_data/llm --out sota/llm/gemini_decision_2.json
+python -m sota.llm.score --dir ../sota_data/llm --pred sota/llm --logits ../sota_data/final/A_test/logits \
+    --extra "Gemini Decision 2=sota/llm/gemini_decision_2.json"
+```
+
 ## How it works
 
 1. **Causal features** (`features.py`). One pass over the user's log produces, for every

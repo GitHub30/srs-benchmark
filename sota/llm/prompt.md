@@ -25,3 +25,19 @@ Four agents each received one task file (`tasks_1.md` … `tasks_4.md`, 150 item
 > Write the result to `pred_N.json` as one JSON object mapping every item id to its probability.
 
 Each agent reported that the only command it ran was a check that its output file parses.
+
+# Question put to the decision model
+
+`decisions_api.py` sends every item on its own to the Gemini Decisions API (`gemini-decision-2`,
+which returns a probability for a yes/no question and generates no text). The shared input is the
+format explanation from the head of the tasks file followed by the one item; the question is
+
+> Did the user recall the card at this review (rating 2, 3 or 4, as opposed to 1 = Again)? The
+> per-user and per-interval retention figures in the item are real running statistics and are a
+> sensible anchor; adjust them using the card's own history (failures, how the current gap
+> compares with earlier gaps, same-day relearning, how the day is going).
+
+(`gemini_decision_2.json`), and in a second run only its first sentence
+(`gemini_decision_2_plain.json`). Both wordings were fixed before any answer was scored and
+neither was changed afterwards. Unlike the reading agent, the decision model sees one item at a
+time, never the other items of the same user.

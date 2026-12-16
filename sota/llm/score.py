@@ -1,6 +1,7 @@
 """Score the language model's predictions against the network and simple baselines.
 
-  python -m sota.llm.score --dir ../sota_data/llm --pred sota/llm --logits ../sota_data/final/A_test/logits
+  python -m sota.llm.score --dir ../sota_data/llm --pred sota/llm --logits ../sota_data/final/A_test/logits \
+      --extra "decision model=sota/llm/gemini_decision_2.json"
 """
 
 import argparse
@@ -14,6 +15,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--dir", default="../sota_data/llm")
 ap.add_argument("--pred", default="sota/llm", help="directory with pred_*.json")
 ap.add_argument("--logits", required=True, help="logits of the network for the sampled users (sota.predict --save-logits)")
+ap.add_argument("--extra", nargs="*", default=[], help="further predictors, as 'label=file.json' (item id -> probability)")
 a_ = ap.parse_args()
 D = a_.dir
 lab = json.load(open(f"{D}/hidden/labels.json"))
@@ -28,6 +30,7 @@ cl = lambda p: np.clip(np.asarray(p, float), 0.01, 0.99)
 lg = {u: np.load(f"{a_.logits}/{u}.npy").astype(np.float64) for u in np.unique(usr)}
 P = {
     "language-model agent (reads each item)": cl([pred[i] for i in ids]),
+    **{e.split("=", 1)[0]: cl([json.load(open(e.split("=", 1)[1]))[i] for i in ids]) for e in a_.extra},
     "StreamGRU (network, fold A model)": cl([1 / (1 + np.exp(-lg[lab[i]["uid"]][lab[i]["t"]])) for i in ids]),
     "user's retention at similar intervals": cl([lab[i]["ret_ivl"] for i in ids]),
     "user's retention so far": cl([lab[i]["ret_all"] for i in ids]),
@@ -46,12 +49,21 @@ for k in P:
     d = ll(P[k]) - ll(P[ref])
     bs = [d[rng.integers(0, len(d), len(d))].mean() for _ in range(5000)]
     print(f"log loss, {k} minus StreamGRU: {d.mean():+.4f}  (95% bootstrap interval {np.percentile(bs, 2.5):+.4f} .. {np.percentile(bs, 97.5):+.4f})")
-a, b = P["language-model agent (reads each item)"], P[ref]
-print("correlation of the two predictors' logits: %.3f" % np.corrcoef(np.log(a / (1 - a)), np.log(b / (1 - b)))[0, 1])
-for w in (0.25, 0.5):
-    m = 1 / (1 + np.exp(-((1 - w) * np.log(b / (1 - b)) + w * np.log(a / (1 - a)))))
-    print(f"logit average, weight {w} on the agent: LogLoss {ll(m).mean():.4f} AUC {roc_auc_score(y, m):.4f}")
-# calibration of the subagent in 5 bins
-q = np.quantile(a, [0, .2, .4, .6, .8, 1])
-print("agent calibration (mean predicted -> observed):", ", ".join(f"{a[(a >= q[i]) & (a <= q[i+1])].mean():.2f}->{y[(a >= q[i]) & (a <= q[i+1])].mean():.2f}" for i in range(5)))
-print("StreamGRU calibration:", ", ".join(f"{b[(b >= r0) & (b <= r1)].mean():.2f}->{y[(b >= r0) & (b <= r1)].mean():.2f}" for r0, r1 in zip(np.quantile(b, [0, .2, .4, .6, .8]), np.quantile(b, [.2, .4, .6, .8, 1]))))
+lgt = lambda p: np.log(p / (1 - p))
+b = P[ref]
+others = list(P)[: 1 + len(a_.extra)]
+for k in others:
+    a = P[k]
+    print(f"{k}: correlation of its logits with StreamGRU's {np.corrcoef(lgt(a), lgt(b))[0, 1]:.3f}")
+    for w in (0.25, 0.5):
+        m = 1 / (1 + np.exp(-((1 - w) * lgt(b) + w * lgt(a))))
+        print(f"  logit average with StreamGRU, weight {w} on it: LogLoss {ll(m).mean():.4f} AUC {roc_auc_score(y, m):.4f}")
+for k in others[1:]:
+    d = ll(P[k]) - ll(P[others[0]])
+    bs = [d[rng.integers(0, len(d), len(d))].mean() for _ in range(5000)]
+    print(f"log loss, {k} minus {others[0]}: {d.mean():+.4f}  (95% bootstrap interval {np.percentile(bs, 2.5):+.4f} .. {np.percentile(bs, 97.5):+.4f}); logit correlation {np.corrcoef(lgt(P[k]), lgt(P[others[0]]))[0, 1]:.3f}")
+# calibration in 5 equally filled bins
+for k in others + [ref]:
+    a = P[k]
+    q = np.quantile(a, [0, .2, .4, .6, .8, 1])
+    print(f"calibration of {k} (mean predicted -> observed):", ", ".join(f"{a[(a >= q[i]) & (a <= q[i+1])].mean():.2f}->{y[(a >= q[i]) & (a <= q[i+1])].mean():.2f}" for i in range(5)))
