@@ -19,7 +19,7 @@ def main():
     ap.add_argument("--att", type=int, default=0)
     ap.add_argument("--mem", type=int, default=0)
     ap.add_argument("--k-other", type=int, default=4)
-    ap.add_argument("--k-card", type=int, default=32)
+    ap.add_argument("--k-card", type=int, default=16)
     ap.add_argument("--rd-layers", type=int, default=1)
     ap.add_argument("--mem-w", type=int, default=64, help="ring size; below 80 some records get overwritten")
     a = ap.parse_args()
