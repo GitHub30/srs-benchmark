@@ -65,13 +65,14 @@ def feedback(o, rating, ldur, kind):
 
 class Net(nn.Module):
     def __init__(self, d=512, layers=2, d_in=384, dropout=0.0, emb=6, rnn="gru", fb=0, att=0, heads=4, d_att=256,
-                 fnum=166, fcat=16, mem=0, d_read=256, mem_w=131072, ahead=0, k_other=K_SIB):  # fmt: skip
+                 fnum=166, fcat=16, mem=0, d_read=256, mem_w=131072, ahead=0, k_other=K_SIB,
+                 k_card=16):  # fmt: skip
         super().__init__()
         self.cfg = dict(d=d, layers=layers, d_in=d_in, dropout=dropout, emb=emb, rnn=rnn, fb=fb, att=att, heads=heads,
                         d_att=d_att, fnum=fnum, fcat=fcat, mem=mem, d_read=d_read, mem_w=mem_w, ahead=ahead,
-                        k_other=k_other)  # fmt: skip
+                        k_other=k_other, k_card=k_card)  # fmt: skip
         self.fb, self.att, self.heads = fb, att, heads
-        self.mem, self.mem_w, self.ahead, self.k_other = mem, mem_w, ahead, k_other
+        self.mem, self.mem_w, self.ahead, self.k_other, self.k_card = mem, mem_w, ahead, k_other, k_card
         # the model reads the first `fnum` numeric / `fcat` categorical features (features added
         # later sit behind them) plus the previous review's duration / rating in the last column
         self.fnum, self.fcat = fnum, fcat
@@ -162,7 +163,8 @@ class Net(nn.Module):
         """Card memory.  ``rec`` [B,L,D] is the record of every review of this chunk; records of
         earlier chunks live in a per-lane ring buffer addressed by the review's position in the
         user's stream.  ``hist`` [B,L,K] points at the earlier reviews each review may read."""
-        hist = hist[:, :, : K_CARD + self.k_other]  # own card, then siblings (and neighbours)
+        KC = self.k_card  # own card (the most recent KC reviews), then siblings (and neighbours)
+        hist = torch.cat([hist[:, :, :KC], hist[:, :, K_CARD : K_CARD + self.k_other]], 2)
         B, L, K = hist.shape
         D, W = rec.shape[-1], self.mem_w
         idx, day = ids[..., 5].long(), ids[..., 4].long()
@@ -195,17 +197,17 @@ class Net(nn.Module):
         # the card's own history, oldest first, summarised by a small recurrent reader.  The
         # readable records of a card are always its most recent ones (a prefix of the pointer
         # list), so only those steps are run: reviews without any are skipped altogether.
-        n_ok = ok[:, :, :K_CARD, 0].sum(-1).view(B * L)
+        n_ok = ok[:, :, :KC, 0].sum(-1).view(B * L)
         sel = (n_ok > 0).nonzero().squeeze(-1)
         e_card = rec.new_zeros(B * L, self.rd.hidden_size)
         if len(sel):
             n_sel = n_ok[sel]
-            order = (n_sel.unsqueeze(-1) - 1 - torch.arange(K_CARD, device=rec.device)).clamp(min=0)
-            xc = X.view(B * L, K, D + 3)[sel, :K_CARD].gather(1, order.unsqueeze(-1).expand(-1, -1, D + 3))
+            order = (n_sel.unsqueeze(-1) - 1 - torch.arange(KC, device=rec.device)).clamp(min=0)
+            xc = X.view(B * L, K, D + 3)[sel, :KC].gather(1, order.unsqueeze(-1).expand(-1, -1, D + 3))
             packed = nn.utils.rnn.pack_padded_sequence(xc, n_sel.cpu(), batch_first=True, enforce_sorted=False)
             e_card = e_card.index_copy(0, sel, self.rd(packed)[1][0].to(e_card.dtype))
         e_card = e_card.view(B, L, -1)
-        e_sib = self.sib(X[:, :, K_CARD:].reshape(B, L, (K - K_CARD) * (D + 3)))
+        e_sib = self.sib(X[:, :, KC:].reshape(B, L, (K - KC) * (D + 3)))
         with torch.no_grad():
             w = torch.where(idx >= 0, idx % W, torch.full_like(idx, W))
             bank.scatter_(1, ex(w), rec.detach().to(bank.dtype))

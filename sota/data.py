@@ -25,9 +25,9 @@ torch.multiprocessing.set_sharing_strategy("file_system")
 F_NUM_IN = F_NUM + 1  # + log duration of the previous review
 F_CAT_IN = F_CAT + 1  # + rating of the previous review
 KIND_NONE, KIND_LONG, KIND_SHORT = 0, 1, 2
-# pointers to earlier reviews: of the same card, of its sibling cards, of the two cards created
-# right before / after it
-K_CARD, K_SIB, K_NB = 16, 2, 2
+# pointers to earlier reviews: of the same card (a model may use fewer), of its sibling cards,
+# of the two cards created right before / after it
+K_CARD, K_SIB, K_NB = 32, 2, 2
 N_HIST = K_CARD + K_SIB + K_NB
 
 
