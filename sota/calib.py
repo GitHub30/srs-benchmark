@@ -19,7 +19,7 @@ N_CAL = N_GROUP + 3 * len(TABLES) + 4
 I_NLONG, I_LAPSE = NUM_NAMES.index("c_nlong"), NUM_NAMES.index("c_lapse")
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _resid(deck, preset, kind, y, logit, ed, nlong, lapse, state, n_out):
     n = len(deck)
     nd = deck.max() + 1 if n else 0

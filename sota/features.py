@@ -119,14 +119,14 @@ def load_user(data_dir, uid):
     }
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _fsrs_r(t, s, w):
     decay = -w[20]
     factor = np.exp(np.log(0.9) / decay) - 1.0
     return (1.0 + factor * t / s) ** decay
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _compute(card, note, deck, preset, day, rating, state, dur, ed, es, w, F_NUM, F_CAT, s0, e0):
     """One causal pass over reviews [0, e0); features are written for reviews [s0, e0) only."""
     n = card.shape[0]

@@ -17,6 +17,11 @@ from numba import njit
 from .common import load_align
 from .features import F_CAT, F_NUM, compute_features, load_user
 
+# Loader workers hand tensors over as files in /dev/shm: the default descriptor-passing
+# strategy needs the sending worker to answer a handshake for every tensor, which stalls
+# the training loop whenever that worker is busy building the next user.
+torch.multiprocessing.set_sharing_strategy("file_system")
+
 F_NUM_IN = F_NUM + 1  # + log duration of the previous review
 F_CAT_IN = F_CAT + 1  # + rating of the previous review
 KIND_NONE, KIND_LONG, KIND_SHORT = 0, 1, 2
@@ -36,7 +41,7 @@ def cached_raw(data_dir, uid, cache_dir=None):
     return raw
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _new_mask(card, valid):
     """True until (and including) the first valid answer of each card."""
     seen = np.zeros(card.max() + 1, np.bool_)
