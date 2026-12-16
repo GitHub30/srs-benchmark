@@ -66,11 +66,11 @@ def feedback(o, rating, ldur, kind):
 class Net(nn.Module):
     def __init__(self, d=512, layers=2, d_in=384, dropout=0.0, emb=6, rnn="gru", fb=0, att=0, heads=4, d_att=256,
                  fnum=166, fcat=16, mem=0, d_read=256, mem_w=131072, ahead=0, k_other=K_SIB,
-                 k_card=16):  # fmt: skip
+                 k_card=16, rd_layers=1):  # fmt: skip
         super().__init__()
         self.cfg = dict(d=d, layers=layers, d_in=d_in, dropout=dropout, emb=emb, rnn=rnn, fb=fb, att=att, heads=heads,
                         d_att=d_att, fnum=fnum, fcat=fcat, mem=mem, d_read=d_read, mem_w=mem_w, ahead=ahead,
-                        k_other=k_other, k_card=k_card)  # fmt: skip
+                        k_other=k_other, k_card=k_card, rd_layers=rd_layers)  # fmt: skip
         self.fb, self.att, self.heads = fb, att, heads
         self.mem, self.mem_w, self.ahead, self.k_other, self.k_card = mem, mem_w, ahead, k_other, k_card
         # the model reads the first `fnum` numeric / `fcat` categorical features (features added
@@ -100,7 +100,7 @@ class Net(nn.Module):
             self.g1 = nn.GRU(d_in, d, batch_first=True)
             self.head1 = nn.Sequential(nn.Linear(d + d_in, d // 2), nn.GELU(), nn.Linear(d // 2, 6))
             self.rec = nn.Linear(d + d_in + N_ANS + FB_DIM, mem)
-            self.rd = nn.GRU(mem + 3, d_read, batch_first=True)
+            self.rd = nn.GRU(mem + 3, d_read, num_layers=rd_layers, batch_first=True)
             self.sib = nn.Sequential(nn.Linear(k_other * (mem + 3), d_read // 2), nn.GELU())
             self.g2 = nn.GRU(d + d_read + d_read // 2, d, batch_first=True)
         else:
@@ -205,7 +205,7 @@ class Net(nn.Module):
             step = n_ok[seq] - 1 - ki[cm]  # 0 = the oldest readable review of the card
             at = (sizes.cumsum(0) - sizes)[step] + rank[seq]
             data = x.new_zeros(len(at), D + 3).index_copy(0, at, x[cm])
-            h = self.rd(nn.utils.rnn.PackedSequence(data, sizes.cpu()))[1][0]
+            h = self.rd(nn.utils.rnn.PackedSequence(data, sizes.cpu()))[1][-1]
             e_card = e_card.index_copy(0, sel[perm], h.to(e_card.dtype))
         e_card = e_card.view(B, L, -1)
         om = ki >= KC

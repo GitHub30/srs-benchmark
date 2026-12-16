@@ -107,6 +107,7 @@ def main():
     ap.add_argument("--d-read", type=int, default=256, help="width of the card-memory reader")
     ap.add_argument("--k-other", type=int, default=4, help="memory pointers besides the own card: 2 siblings (+ 2 neighbours)")
     ap.add_argument("--k-card", type=int, default=32, help="earlier reviews of the card that the memory reads (at most 32)")
+    ap.add_argument("--rd-layers", type=int, default=1, help="layers of the card-memory reader")
     ap.add_argument("--w-aux", type=float, default=0.5, help="weight of the first-stage loss (with --fb / --mem)")
     ap.add_argument("--w-ahead", type=float, default=0.0, help="weight of the next-review-of-the-card task (0 = off)")
     ap.add_argument("--val-raw", action="store_true", help="with --ema: also validate the un-averaged weights")
@@ -135,7 +136,7 @@ def main():
 
     mk = dict(d=a.d, layers=a.layers, d_in=a.d_in, dropout=a.dropout, rnn=a.rnn, fb=a.fb, att=a.att, heads=a.heads,
               d_att=a.d_att, mem=a.mem, d_read=a.d_read, mem_w=a.window, ahead=int(a.w_ahead > 0),
-              k_other=a.k_other, k_card=a.k_card)  # fmt: skip
+              k_other=a.k_other, k_card=a.k_card, rd_layers=a.rd_layers)  # fmt: skip
     if a.feat == 2:
         mk.update(fnum=F_NUM, fcat=F_CAT)
     model = Net(**mk).to(dev)
