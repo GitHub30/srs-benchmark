@@ -232,13 +232,18 @@ def main():
             rows = [user_metrics(u, y_, p_, b_) for u, (y_, p_, b_) in vl(net).items() if len(y_)]
             sm = summarize(rows)
             rec = {"step": step + 1, **sm, "minutes": (time.time() - t0) / 60}
+            raw_rows = None
             if ema is not None:  # also the un-averaged weights, comparable with runs without --ema
-                rec["raw"] = summarize([user_metrics(u, y_, p_, b_) for u, (y_, p_, b_) in vl(model).items() if len(y_)])
+                raw_rows = [user_metrics(u, y_, p_, b_) for u, (y_, p_, b_) in vl(model).items() if len(y_)]
+                rec["raw"] = summarize(raw_rows)
             print("VAL", json.dumps(rec), flush=True)
             log.write(json.dumps(rec) + "\n")
             log.flush()
             with open(out / "val_rows.jsonl", "a") as f:  # per-user results of every validation
-                f.write(json.dumps({"step": step + 1, "rows": {r["user"]: r["metrics"] for r in rows}}) + "\n")
+                rec_rows = {"step": step + 1, "rows": {r["user"]: r["metrics"] for r in rows}}
+                if raw_rows is not None:
+                    rec_rows["raw_rows"] = {r["user"]: r["metrics"] for r in raw_rows}
+                f.write(json.dumps(rec_rows) + "\n")
             ck = {"model": model.state_dict(), "cfg": model.cfg, "step": step + 1, "opt": opt.state_dict()}
             if ema is not None:
                 ck["ema"] = ema.state_dict()
