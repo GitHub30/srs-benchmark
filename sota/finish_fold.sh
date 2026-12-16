@@ -18,10 +18,11 @@ if [ "$FOLD" = A ]; then TEST=1-5000; else TEST=5001-10000; fi
 VAL=$SPLITS/val_$FOLD.json
 EVAL="main=$ALIGN short=$ALIGN_SHORT"
 mkdir -p "$OUT"
-python -m sota.predict --data $DATA --cache $CACHE --ckpt $CKPTS --users $VAL --eval $EVAL \
-    --out $OUT/${FOLD}_val --save-logits "$@"
-python -m sota.predict --data $DATA --cache $CACHE --ckpt $CKPTS --users $TEST --eval $EVAL \
-    --out $OUT/${FOLD}_test --save-logits "$@"
+# a prediction that is already there (main.jsonl is written last) is not repeated
+[ -f $OUT/${FOLD}_val/main.jsonl ] || python -m sota.predict --data $DATA --cache $CACHE --ckpt $CKPTS \
+    --users $VAL --eval $EVAL --out $OUT/${FOLD}_val --save-logits "$@"
+[ -f $OUT/${FOLD}_test/main.jsonl ] || python -m sota.predict --data $DATA --cache $CACHE --ckpt $CKPTS \
+    --users $TEST --eval $EVAL --out $OUT/${FOLD}_test --save-logits "$@"
 for S in main short; do
     A=$ALIGN; [ $S = short ] && A=$ALIGN_SHORT
     python -m sota.calibrate fit --data $DATA --cache $CACHE --logits $OUT/${FOLD}_val/logits --users $VAL \
