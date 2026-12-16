@@ -22,9 +22,9 @@ from .model import Net, reset_state
 TARGETS = ("rating", "ldur", "kind")
 
 
-def run(model, batch, state):
+def run(model, batch, state, train=False):
     return model(batch["num"], batch["cat"].long(), state, batch["rating"].long(), batch["ldur"], batch["kind"],
-                 batch["ids"], batch["hist"])  # fmt: skip
+                 batch["ids"], batch["hist"], batch["nxt_d"] if train else None)  # fmt: skip
 
 
 def parse_users(s):
@@ -106,6 +106,7 @@ def main():
     ap.add_argument("--mem", type=int, default=0, help="width of a card-memory record (0 = off)")
     ap.add_argument("--d-read", type=int, default=256, help="width of the card-memory reader")
     ap.add_argument("--w-aux", type=float, default=0.5, help="weight of the first-stage loss (with --fb / --mem)")
+    ap.add_argument("--w-ahead", type=float, default=0.0, help="weight of the next-review-of-the-card task (0 = off)")
     a = ap.parse_args()
 
     torch.manual_seed(a.seed)
@@ -130,7 +131,7 @@ def main():
     print(f"train users {len(users)}  val users {len(val_users)}  device {dev}", flush=True)
 
     mk = dict(d=a.d, layers=a.layers, d_in=a.d_in, dropout=a.dropout, rnn=a.rnn, fb=a.fb, att=a.att, heads=a.heads,
-              d_att=a.d_att, mem=a.mem, d_read=a.d_read, mem_w=a.window)  # fmt: skip
+              d_att=a.d_att, mem=a.mem, d_read=a.d_read, mem_w=a.window, ahead=int(a.w_ahead > 0))  # fmt: skip
     if a.feat == 2:
         mk.update(fnum=F_NUM, fcat=F_CAT)
     model = Net(**mk).to(dev)
@@ -194,7 +195,7 @@ def main():
         batch = to_dev(next(lanes), dev)
         state = reset_state(state, batch["reset"])
         with torch.autocast(dev.type, dtype=torch.float16, enabled=amp):
-            o, state, o1 = run(model, batch, state)
+            o, state, aux = run(model, batch, state, train=True)
         kind = batch["kind"]
         rating = batch["rating"].long()
         y = (rating > 1).float()
@@ -214,8 +215,15 @@ def main():
             return l_long + a.w_short * l_short + a.w_rating * l_rating + a.w_dur * l_dur, l_long, l_short, l_rating
 
         loss, loss_long, loss_short, loss_rating = losses(o)
-        if o1 is not None:
-            loss = loss + a.w_aux * losses(o1)[0]
+        if "o1" in aux:
+            loss = loss + a.w_aux * losses(aux["o1"])[0]
+        if "ahead" in aux:
+            ah, nr = aux["ahead"], batch["nxt_r"].long()
+            wa = uw * (nr > 0)
+            bce = F.binary_cross_entropy_with_logits(ah[..., 0], (nr > 1).float(), reduction="none")
+            ce = F.cross_entropy(ah[..., 1:5].reshape(-1, 4), (nr - 1).clamp(min=0).reshape(-1), reduction="none")
+            l_ahead = ((bce + a.w_rating * ce.view_as(bce)) * wa).sum() / wa.sum().clamp(min=1e-9)
+            loss = loss + a.w_ahead * l_ahead
         opt.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
         scaler.unscale_(opt)
@@ -227,7 +235,7 @@ def main():
             with torch.no_grad():
                 for pe, pm in zip(ema.parameters(), model.parameters()):
                     pe.lerp_(pm, 1 - dk)
-        agg += np.array([loss_long.item(), loss_short.item(), loss_rating.item(), 1.0])
+        agg += np.array([loss_long.item(), loss_short.item(), l_ahead.item() if "ahead" in aux else loss_rating.item(), 1.0])
         if (step + 1) % 50 == 0:
             el = time.time() - t0
             print(

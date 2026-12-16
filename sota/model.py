@@ -65,12 +65,12 @@ def feedback(o, rating, ldur, kind):
 
 class Net(nn.Module):
     def __init__(self, d=512, layers=2, d_in=384, dropout=0.0, emb=6, rnn="gru", fb=0, att=0, heads=4, d_att=256,
-                 fnum=166, fcat=16, mem=0, d_read=256, mem_w=131072):  # fmt: skip
+                 fnum=166, fcat=16, mem=0, d_read=256, mem_w=131072, ahead=0):  # fmt: skip
         super().__init__()
         self.cfg = dict(d=d, layers=layers, d_in=d_in, dropout=dropout, emb=emb, rnn=rnn, fb=fb, att=att, heads=heads,
-                        d_att=d_att, fnum=fnum, fcat=fcat, mem=mem, d_read=d_read, mem_w=mem_w)  # fmt: skip
+                        d_att=d_att, fnum=fnum, fcat=fcat, mem=mem, d_read=d_read, mem_w=mem_w, ahead=ahead)  # fmt: skip
         self.fb, self.att, self.heads = fb, att, heads
-        self.mem, self.mem_w = mem, mem_w
+        self.mem, self.mem_w, self.ahead = mem, mem_w, ahead
         # the model reads the first `fnum` numeric / `fcat` categorical features (features added
         # later sit behind them) plus the previous review's duration / rating in the last column
         self.fnum, self.fcat = fnum, fcat
@@ -108,6 +108,12 @@ class Net(nn.Module):
             nn.Linear(d + d_in + extra, d), nn.GELU(), nn.Dropout(dropout), nn.Linear(d, d // 2),
             nn.GELU(), nn.Linear(d // 2, 6),
         )  # fmt: skip
+        if ahead:
+            # training-only task: from what is known right after a review was answered, predict
+            # the result of the card's next review, given how much later that review happens
+            self.ahead_head = nn.Sequential(
+                nn.Linear((mem if mem else d + d_in + N_ANS) + 3, d // 2), nn.GELU(), nn.Linear(d // 2, 5)
+            )
         if fb:
             # second stage: a recurrent layer that also sees how wrong the first stage
             # was on the previous review, and outputs a correction to it
@@ -205,13 +211,22 @@ class Net(nn.Module):
             bday.scatter_(1, w, day)
         return torch.cat([e_card, e_sib], -1), {"bank": bank, "bidx": bidx, "bday": bday}
 
-    def forward(self, num, cat, state=None, rating=None, ldur=None, kind=None, ids=None, hist=None):
-        """num [B,L,F] float, cat [B,L,Fc] long -> (out [B,L,6], state, first-stage out or None).
+    def _ahead(self, u, nxt_d):
+        d = nxt_d.to(u.dtype)
+        dt = torch.cat([d[..., :1] / 8.0, d[..., 1:] / 16.0, (d[..., :1] == 0).to(u.dtype)], -1)
+        return self.ahead_head(torch.cat([u, dt], -1)).float()
+
+    def forward(self, num, cat, state=None, rating=None, ldur=None, kind=None, ids=None, hist=None, nxt_d=None):
+        """num [B,L,F] float, cat [B,L,Fc] long -> (out [B,L,6], state, aux).
 
         out[..., 0] recall logit, out[..., 1:5] rating logits, out[..., 5] log-duration.
-        With ``fb`` or ``att`` the answers (rating, ldur, kind) are needed too; they only
-        ever reach the predictions of *later* reviews (see sota/check_model_causal.py).
+        With ``fb``, ``att`` or ``mem`` the answers (rating, ldur, kind) are needed too; they
+        only ever reach the predictions of *later* reviews (see sota/check_model_causal.py).
+        ``aux`` holds training-only outputs: "o1" (first-stage prediction) and, when ``nxt_d``
+        (time until the card's next review) is given, "ahead" (prediction of that review).
         """
+        aux = {}
+        do_ahead = self.ahead and nxt_d is not None
         num, cat = self._cols(num, self.fnum), self._cols(cat, self.fcat)
         x = ((num.float() - self.mu) / self.sd).clamp(-8, 8)
         e = [emb(cat[..., i]) for i, emb in enumerate(self.embs)]
@@ -222,7 +237,7 @@ class Net(nn.Module):
             a, mem = self._attend(h1, z, st, rating, ldur, kind, ids)
             h2, s2 = self.g2(torch.cat([h1, a], dim=-1), st.get("g2"))
             out = self.head(torch.cat([self.drop(h2), z, a], dim=-1)).float()
-            return out, {"g1": s1, "g2": s2, **mem}, None
+            return out, {"g1": s1, "g2": s2, **mem}, aux
         if self.mem:
             st = state or {}
             h1, s1 = self.g1(z, st.get("g1"))
@@ -233,10 +248,16 @@ class Net(nn.Module):
             e, bank = self._read(rec, st, ids, hist)
             h2, s2 = self.g2(torch.cat([h1, e], dim=-1), st.get("g2"))
             out = self.head(torch.cat([self.drop(h2), z, e], dim=-1)).float()
-            return out, {"g1": s1, "g2": s2, **bank}, o1
+            aux["o1"] = o1
+            if do_ahead:  # the record alone has to carry what the card's next review needs
+                aux["ahead"] = self._ahead(rec, nxt_d)
+            return out, {"g1": s1, "g2": s2, **bank}, aux
         if not self.fb:
             h, state = self.rnn(z, state)
-            return self.head(torch.cat([self.drop(h), z], dim=-1)).float(), state, None
+            hz = torch.cat([self.drop(h), z], dim=-1)
+            if do_ahead:
+                aux["ahead"] = self._ahead(torch.cat([hz, answer_feats(rating, ldur, kind).to(hz.dtype)], -1), nxt_d)
+            return self.head(hz).float(), state, aux
         st = state or {}
         h, sa = self.rnn(z, st.get("a"))
         hz = torch.cat([self.drop(h), z], dim=-1)
@@ -246,7 +267,8 @@ class Net(nn.Module):
         f_in = torch.cat([prev.unsqueeze(1), f[:, :-1]], dim=1)
         h2, sb = self.rnn2(self.fb_in(torch.cat([hz, f_in.to(hz.dtype)], dim=-1)), st.get("b"))
         out = o1 + self.head2(torch.cat([self.drop(h2), hz], dim=-1)).float()
-        return out, {"a": sa, "b": sb, "f": f[:, -1]}, o1
+        aux["o1"] = o1
+        return out, {"a": sa, "b": sb, "f": f[:, -1]}, aux
 
 
 def reset_state(state, reset):

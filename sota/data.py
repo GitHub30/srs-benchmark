@@ -90,6 +90,24 @@ def _hist_index(card, note, s0, e0, KC, KS):
     return out
 
 
+@njit(cache=True, nogil=True)
+def _next_review(card, rating, ed, es):
+    """Training target of the "ahead" task: rating of the *next* review of the same card
+    (0 = none) and how long after this one it happens (log1p days, log1p seconds)."""
+    n = len(card)
+    nxt = np.full(card.max() + 1, -1, np.int64)
+    r = np.zeros(n, np.uint8)
+    d = np.zeros((n, 2), np.float32)
+    for t in range(n - 1, -1, -1):
+        j = nxt[card[t]]
+        if j >= 0 and rating[j] >= 1 and rating[j] <= 4 and rating[t] >= 1 and rating[t] <= 4:
+            r[t] = rating[j]
+            d[t, 0] = np.log1p(max(ed[j], 0))
+            d[t, 1] = np.log1p(max(es[j], 0.0))
+        nxt[card[t]] = t
+    return r, d
+
+
 def thin(raw, rng, lo=0.5):
     """Training augmentation: keep a random subset of the user's cards (all reviews of a
     kept card stay), i.e. pretend the user studied only part of the collection."""
@@ -140,12 +158,17 @@ def build_user(data_dir, uid, align_dir=None, cache_dir=None, window=None, burn=
         cat[:, F_CAT] = np.where(valid[s - 1 : e - 1], rating[s - 1 : e - 1], 0)
     kind = kind[s:e].copy()
     kind[:nb] = KIND_NONE  # state is cold at a mid-history start: do not score it
+    nxt_r, nxt_d = _next_review(raw["card"], raw["rating"], raw["ed"], raw["es"])
+    nxt_r = nxt_r[s:e].copy()
+    nxt_r[:nb] = 0
     ids = np.stack(
         [raw["card"][s:e], raw["note"][s:e], raw["deck"][s:e], raw["preset"][s:e], raw["day"][s:e], np.arange(s, e)], 1
     ).astype(np.int32)  # identities and time stamps, used only by the attention / card memory
     out.update(
         ids=torch.from_numpy(ids),
         hist=torch.from_numpy(_hist_index(raw["card"], raw["note"], s, e, K_CARD, K_SIB)),
+        nxt_r=torch.from_numpy(nxt_r),
+        nxt_d=torch.from_numpy(nxt_d[s:e].astype(np.float16)),
         num=torch.from_numpy(num),
         cat=torch.from_numpy(cat),
         rating=torch.from_numpy(np.clip(rating[s:e], 1, 4).astype(np.uint8)),
@@ -221,6 +244,8 @@ class LaneBatcher:
         ids = torch.zeros(B, L, 6, dtype=torch.int32)
         ids[..., 5] = -1  # position in the user's stream; -1 = padding
         hist = torch.full((B, L, N_HIST), -1, dtype=torch.int32)
+        nxt_r = torch.zeros(B, L, dtype=torch.uint8)
+        nxt_d = torch.zeros(B, L, 2, dtype=torch.float16)
         uw = torch.zeros(B, dtype=torch.float32)
         reset = torch.zeros(B, dtype=torch.bool)
         meta = []
@@ -241,6 +266,8 @@ class LaneBatcher:
             kind[b, :m] = u["kind"][p : p + m]
             ids[b, :m] = u["ids"][p : p + m]
             hist[b, :m] = u["hist"][p : p + m]
+            nxt_r[b, :m] = u["nxt_r"][p : p + m]
+            nxt_d[b, :m] = u["nxt_d"][p : p + m]
             uw[b] = u["n_long"]
             meta.append((b, u, p, m))
             self.pos[b] = p + m
@@ -248,8 +275,8 @@ class LaneBatcher:
                 self.lane[b] = None
         if not meta:
             raise StopIteration
-        return dict(num=num, cat=cat, rating=rating, ldur=ldur, kind=kind, ids=ids, hist=hist, n_long=uw, reset=reset,
-                    meta=meta)  # fmt: skip
+        return dict(num=num, cat=cat, rating=rating, ldur=ldur, kind=kind, ids=ids, hist=hist, nxt_r=nxt_r, nxt_d=nxt_d,
+                    n_long=uw, reset=reset, meta=meta)  # fmt: skip
 
 
 class LaneStream(torch.utils.data.IterableDataset):
